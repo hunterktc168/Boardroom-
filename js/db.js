@@ -60,6 +60,7 @@ export function getDB() {
 
     request.onerror = (event) => {
       console.error('IndexedDB open error:', event.target.error);
+      dbPromise = null;
       reject(event.target.error);
     };
   });

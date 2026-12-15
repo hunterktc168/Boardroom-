@@ -29,34 +29,57 @@ function formatOpenAIMessages(system, messages = []) {
 }
 
 /**
- * Format messages for Anthropic API
+ * Merge consecutive messages sharing the same role to satisfy strict turn alternation APIs
+ */
+function mergeAlternatingRoles(formatted, assistantRoleName = 'assistant') {
+  const merged = [];
+  for (const item of formatted) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === item.role) {
+      prev.content = `${prev.content}\n\n${item.content}`;
+    } else {
+      merged.push({ ...item });
+    }
+  }
+  if (merged.length === 0) {
+    merged.push({ role: 'user', content: 'Begin board deliberation.' });
+  } else if (merged[0].role === assistantRoleName) {
+    merged.unshift({ role: 'user', content: 'Begin board deliberation.' });
+  }
+  return merged;
+}
+
+/**
+ * Format messages for Anthropic API (enforces alternating user/assistant starting with user)
  */
 function formatAnthropicMessages(messages = []) {
-  const result = [];
+  const raw = [];
   for (const m of messages) {
     if (m.role === 'system') continue; // Anthropic expects system as top-level parameter
-    result.push({
+    raw.push({
       role: m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user',
       content: m.content || m.text || ''
     });
   }
-  if (result.length === 0) {
-    result.push({ role: 'user', content: 'Begin board deliberation.' });
-  }
-  return result;
+  return mergeAlternatingRoles(raw, 'assistant');
 }
 
 /**
- * Format messages for Gemini API
+ * Format messages for Gemini API (enforces alternating user/model starting with user)
  */
 function formatGeminiContents(messages = []) {
   if (!messages || messages.length === 0) {
     return [{ role: 'user', parts: [{ text: 'Initiate board deliberation.' }] }];
   }
 
-  return messages.map(m => ({
+  const raw = messages.map(m => ({
     role: m.role === 'model' || m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content || m.text || '' }]
+    content: m.content || m.text || ''
+  }));
+  const merged = mergeAlternatingRoles(raw, 'model');
+  return merged.map(m => ({
+    role: m.role,
+    parts: [{ text: m.content }]
   }));
 }
 
@@ -64,6 +87,9 @@ function formatGeminiContents(messages = []) {
  * Helper to process SSE ReadableStream chunks line by line
  */
 async function* parseSSEStream(response, onDataChunk, signal) {
+  if (!response.body) {
+    throw new Error('Streaming response body is unavailable.');
+  }
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
@@ -75,7 +101,10 @@ async function* parseSSEStream(response, onDataChunk, signal) {
       }
 
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
 
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
@@ -85,25 +114,33 @@ async function* parseSSEStream(response, onDataChunk, signal) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith(':')) continue;
 
-        if (trimmed.startsWith('data: ')) {
-          const dataStr = trimmed.slice(6).trim();
+        if (trimmed.startsWith('data:')) {
+          const dataStr = trimmed.slice(5).trim();
           if (dataStr === '[DONE]') {
             return;
           }
-          const textChunk = onDataChunk(dataStr);
-          if (textChunk) {
-            yield textChunk;
+          if (dataStr) {
+            const textChunk = onDataChunk(dataStr);
+            if (textChunk) {
+              yield textChunk;
+            }
           }
         }
       }
     }
 
-    // Leftover buffer
-    if (buffer.trim().startsWith('data: ')) {
-      const dataStr = buffer.trim().slice(6).trim();
-      if (dataStr && dataStr !== '[DONE]') {
-        const textChunk = onDataChunk(dataStr);
-        if (textChunk) yield textChunk;
+    // Flush any remaining buffered lines
+    if (buffer.trim()) {
+      for (const line of buffer.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith(':')) continue;
+        if (trimmed.startsWith('data:')) {
+          const dataStr = trimmed.slice(5).trim();
+          if (dataStr && dataStr !== '[DONE]') {
+            const textChunk = onDataChunk(dataStr);
+            if (textChunk) yield textChunk;
+          }
+        }
       }
     }
   } finally {
@@ -296,7 +333,7 @@ export class MockProvider {
     // 1. Validation Challenge Target (David interrogating another director's remark)
     if (meta?.action === 'challenge' || (system && system.includes('CLAIM UNDER INTERROGATION'))) {
       const claimText = meta?.claimText || meta?.challengedText || 'the stated assumption';
-      const speaker = meta?.agentName || meta?.challengedSpeaker || 'the prior speaker';
+      const speaker = meta?.agentName || meta?.targetSpeaker || meta?.challengedSpeaker || 'the prior speaker';
       return `### Validation Interrogation — David Okafor
 
 > *Interrogating statement by ${speaker}:*  
@@ -381,7 +418,7 @@ What is the single operational truth about your customers' daily frustration tha
       case 'david':
         return `### Validation Partner Audit — ${ventureName}
 
-${userEcho}
+${chainingPrefix}${userEcho}
 
 I will be blunt: enthusiasm is not traction. Verbal commitments and polite user survey responses are statistically meaningless. In this **${phase}** milestone for **${ventureName}**, our mandate is to falsify assumptions before capital is burned.
 
@@ -397,7 +434,7 @@ What specific empirical evidence do you hold *today* that demonstrates a custome
       case 'priya':
         return `### Operational Architecture & Moat Review — ${ventureName}
 
-${userEcho}
+${chainingPrefix}${userEcho}
 
 Vision without an operational cadence is expensive speculation. For **${ventureName}** to scale smoothly through **${phase}**, we must engineer repeatability into our delivery mechanics and construct structural moats that compound with volume.
 
@@ -414,7 +451,7 @@ What is the primary operational dependency in our delivery stack that will break
       case 'marcus':
         return `### Go-To-Market & Growth Architecture — ${ventureName}
 
-${userEcho}
+${chainingPrefix}${userEcho}
 
 If your messaging attempts to speak to every stakeholder in the enterprise, your customer acquisition cost will consume your margin. In this **${phase}** sprint for **${ventureName}**, we must define a razor-sharp wedge persona.
 
@@ -431,7 +468,7 @@ What is the exact sentence you put on the hero section of your landing page that
       case 'elena':
         return `### CFO Financial Discipline & Unit Economics — ${ventureName}
 
-${userEcho}
+${chainingPrefix}${userEcho}
 
 Let us examine the cold arithmetic. Revenue is vanity; contribution margin is sanity; cash runway is oxygen. In evaluating **${ventureName}** at the **${phase}** stage, I cannot endorse financial projections predicated on hand-waved SaaS margins.
 
@@ -448,7 +485,7 @@ What is our marginal cost to service the hundredth customer versus the first cus
       case 'sam':
         return `### Customer Advocate & Product Scope Audit — ${ventureName}
 
-${userEcho}
+${chainingPrefix}${userEcho}
 
 I am here to represent the actual human being who has to use this software on a stressful Tuesday afternoon. For **${ventureName}** to earn authentic product-market fit during this **${phase}** stage, we must eliminate cognitive friction.
 
@@ -617,12 +654,13 @@ export class OpenAIProvider {
     });
 
     if (!response.ok) {
-      let errText = '';
+      const rawErr = await response.text();
+      let errText = response.statusText;
       try {
-        const errJson = await response.json();
-        errText = errJson.error?.message || response.statusText;
-      } catch (e) {
-        errText = await response.text();
+        const errJson = JSON.parse(rawErr);
+        errText = errJson.error?.message || rawErr || response.statusText;
+      } catch {
+        errText = rawErr || response.statusText;
       }
       throw new Error(`OpenAI API Error (${response.status}): ${errText}`);
     }
@@ -702,12 +740,13 @@ export class AnthropicProvider {
     });
 
     if (!response.ok) {
-      let errText = '';
+      const rawErr = await response.text();
+      let errText = response.statusText;
       try {
-        const errJson = await response.json();
-        errText = errJson.error?.message || response.statusText;
-      } catch (e) {
-        errText = await response.text();
+        const errJson = JSON.parse(rawErr);
+        errText = errJson.error?.message || rawErr || response.statusText;
+      } catch {
+        errText = rawErr || response.statusText;
       }
       throw new Error(`Anthropic API Error (${response.status}): ${errText}`);
     }
@@ -785,12 +824,13 @@ export class GeminiProvider {
     });
 
     if (!response.ok) {
-      let errText = '';
+      const rawErr = await response.text();
+      let errText = response.statusText;
       try {
-        const errJson = await response.json();
-        errText = errJson.error?.message || response.statusText;
-      } catch (e) {
-        errText = await response.text();
+        const errJson = JSON.parse(rawErr);
+        errText = errJson.error?.message || rawErr || response.statusText;
+      } catch {
+        errText = rawErr || response.statusText;
       }
       throw new Error(`Gemini API Error (${response.status}): ${errText}`);
     }
@@ -798,7 +838,11 @@ export class GeminiProvider {
     const chunkExtractor = (dataStr) => {
       try {
         const parsed = JSON.parse(dataStr);
-        return parsed.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        const parts = parsed.candidates?.[0]?.content?.parts || [];
+        return parts
+          .filter(p => !p.thought && typeof p.text === 'string')
+          .map(p => p.text)
+          .join('');
       } catch (err) {
         return '';
       }
@@ -831,30 +875,28 @@ export const PROVIDERS = {
  */
 export async function getProvider() {
   const activeType = await getSetting('llm_provider_type', 'mock');
+  const rawTemp = parseFloat(await getSetting('llm_temperature', '0.7'));
+  const temperature = Number.isFinite(rawTemp) ? rawTemp : 0.7;
+  const rawMax = parseInt(await getSetting('llm_max_tokens', '2048'), 10);
+  const maxTokens = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 2048;
 
   if (activeType === 'openai') {
-    const baseURL = await getSetting('openai_base_url', 'https://api.openai.com/v1');
-    const apiKey = await getSetting('openai_api_key', await getSetting('llm_api_key', ''));
-    const model = await getSetting('openai_model', 'gpt-4o');
-    const temperature = parseFloat(await getSetting('llm_temperature', '0.7'));
-    const maxTokens = parseInt(await getSetting('llm_max_tokens', '2048'), 10);
+    const baseURL = (await getSetting('openai_base_url', '')) || 'https://api.openai.com/v1';
+    const apiKey = (await getSetting('openai_api_key', '')) || (await getSetting('llm_api_key', '')) || '';
+    const model = (await getSetting('openai_model', '')) || 'gpt-4o';
     return new OpenAIProvider({ baseURL, apiKey, model, temperature, maxTokens });
   }
 
   if (activeType === 'anthropic') {
-    const baseURL = await getSetting('anthropic_base_url', 'https://api.anthropic.com');
-    const apiKey = await getSetting('anthropic_api_key', await getSetting('llm_api_key', ''));
-    const model = await getSetting('anthropic_model', 'claude-3-7-sonnet-20250219');
-    const temperature = parseFloat(await getSetting('llm_temperature', '0.7'));
-    const maxTokens = parseInt(await getSetting('llm_max_tokens', '2048'), 10);
+    const baseURL = (await getSetting('anthropic_base_url', '')) || 'https://api.anthropic.com';
+    const apiKey = (await getSetting('anthropic_api_key', '')) || (await getSetting('llm_api_key', '')) || '';
+    const model = (await getSetting('anthropic_model', '')) || 'claude-3-7-sonnet-20250219';
     return new AnthropicProvider({ baseURL, apiKey, model, temperature, maxTokens });
   }
 
   if (activeType === 'gemini') {
-    const apiKey = await getSetting('gemini_api_key', await getSetting('llm_api_key', ''));
-    const model = await getSetting('gemini_model', 'gemini-3.8-flash');
-    const temperature = parseFloat(await getSetting('llm_temperature', '0.7'));
-    const maxTokens = parseInt(await getSetting('llm_max_tokens', '2048'), 10);
+    const apiKey = (await getSetting('gemini_api_key', '')) || (await getSetting('llm_api_key', '')) || '';
+    const model = (await getSetting('gemini_model', '')) || 'gemini-3.8-flash';
     return new GeminiProvider({ apiKey, model, temperature, maxTokens });
   }
 
@@ -912,22 +954,25 @@ export async function testConnection(providerInstance = null) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
 
-    const result = await provider.complete({
-      system: 'Output exactly one word: OK',
-      messages: [{ role: 'user', content: 'Ping' }],
-      maxTokens: 5,
-      temperature: 0.1,
-      signal: controller.signal
-    });
+    try {
+      const result = await provider.complete({
+        system: 'Output exactly one word: OK',
+        messages: [{ role: 'user', content: 'Ping' }],
+        maxTokens: 5,
+        temperature: 0.1,
+        signal: controller.signal
+      });
 
-    clearTimeout(timeoutId);
-    const latencyMs = Math.round(performance.now() - startTime);
+      const latencyMs = Math.round(performance.now() - startTime);
 
-    return {
-      ok: true,
-      latencyMs,
-      message: `Connection successful (${latencyMs}ms). Response: "${result.trim().slice(0, 30)}"`
-    };
+      return {
+        ok: true,
+        latencyMs,
+        message: `Connection successful (${latencyMs}ms). Response: "${result.trim().slice(0, 30)}"`
+      };
+    } finally {
+      clearTimeout(timeoutId);
+    }
   } catch (err) {
     const latencyMs = Math.round(performance.now() - startTime);
     return {

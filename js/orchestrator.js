@@ -155,8 +155,8 @@ export async function singleAgentChat({
     } else {
       if (!agentMsg.text) {
         session.messages.pop();
-        await put('sessions', session);
       }
+      await put('sessions', session);
       if (onAgentSpeakingChange) onAgentSpeakingChange(agent.id, false);
       throw err;
     }
@@ -179,12 +179,13 @@ export async function singleAgentChat({
 }
 
 /**
- * Regenerate the last agent reply in a 1:1 single-agent thread
+ * Regenerate a specific agent reply (or the last agent reply) in-place, preserving round grouping & Socratic turn context
  */
 export async function regenerateLastAgentReply({
   venture,
   phase,
   targetAgentId,
+  messageId = null,
   session,
   onMessageStart,
   onChunk,
@@ -192,55 +193,100 @@ export async function regenerateLastAgentReply({
   onAgentSpeakingChange,
   signal
 }) {
-  const agent = getAgent(targetAgentId) || DEFAULT_AGENTS[0];
   const msgs = session.messages || [];
 
-  let lastAgentIdx = -1;
-  let lastUserMsg = null;
+  let targetIdx = -1;
+  if (messageId) {
+    targetIdx = msgs.findIndex(m => m.id === messageId);
+  }
+  if (targetIdx === -1) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].agentId === targetAgentId && msgs[i].role !== 'user') {
+        targetIdx = i;
+        break;
+      }
+    }
+  }
 
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (lastAgentIdx === -1 && msgs[i].agentId === agent.id && msgs[i].role !== 'user') {
-      lastAgentIdx = i;
-    } else if (lastAgentIdx !== -1 && (msgs[i].role === 'user' || msgs[i].author === 'Founder')) {
-      lastUserMsg = msgs[i];
+  const existingMsg = targetIdx !== -1 ? msgs[targetIdx] : null;
+  const resolvedAgentId = existingMsg?.agentId || targetAgentId;
+  const agent = getAgent(resolvedAgentId) || DEFAULT_AGENTS[0];
+
+  // Locate preceding founder prompt and count prior founder turns before it
+  let lastUserIdx = -1;
+  const searchFrom = targetIdx !== -1 ? targetIdx - 1 : msgs.length - 1;
+  for (let i = searchFrom; i >= 0; i--) {
+    if (msgs[i].role === 'user' || msgs[i].author === 'Founder') {
+      lastUserIdx = i;
       break;
     }
   }
 
-  if (lastAgentIdx !== -1) {
-    msgs.splice(lastAgentIdx, 1);
+  const lastUserMsg = lastUserIdx !== -1 ? msgs[lastUserIdx] : null;
+  const priorFounderTurns = lastUserIdx !== -1
+    ? msgs.slice(0, lastUserIdx).filter(m => m.role === 'user' || m.author === 'Founder').length
+    : 0;
+  const promptText = lastUserMsg ? lastUserMsg.text : `Provide your analytical assessment for ${venture.name}.`;
+
+  const precedingMsgs = targetIdx !== -1 ? msgs.slice(0, targetIdx) : msgs;
+  const trimmedTranscript = precedingMsgs.slice(-12);
+
+  // If regenerating inside a multi-agent round, collect earlier speakers in that same round
+  const roundId = existingMsg?.roundId || null;
+  const priorAgentReplies = roundId
+    ? precedingMsgs
+        .filter(m => m.roundId === roundId && m.role !== 'user' && m.agentId !== 'chair' && !m.isError && m.text)
+        .map(m => ({ agentName: m.author, shortRole: m.role, content: m.text }))
+    : [];
+
+  let systemPrompt = '';
+  if (existingMsg?.isRoundSummary || resolvedAgentId === 'chair') {
+    systemPrompt = buildChairRoundSummaryPrompt({
+      venture,
+      phase: phase.id,
+      founderPrompt: promptText,
+      transcript: trimmedTranscript,
+      priorAgentReplies
+    });
+  } else if (typeof agent.systemPromptTemplate === 'function') {
+    systemPrompt = agent.systemPromptTemplate({
+      venture,
+      phase: phase.id,
+      transcript: trimmedTranscript,
+      priorAgentReplies,
+      deliverable: null,
+      deliverableType: phase.deliverableType
+    });
+  } else {
+    systemPrompt = `You are ${agent.name}, ${agent.role}. Advise the founder directly.`;
   }
 
-  const promptText = lastUserMsg ? lastUserMsg.text : `Provide your analytical assessment for ${venture.name}.`;
-  const trimmedTranscript = msgs.slice(-12);
-
-  const systemPrompt = typeof agent.systemPromptTemplate === 'function'
-    ? agent.systemPromptTemplate({
-        venture,
-        phase: phase.id,
-        transcript: trimmedTranscript,
-        priorAgentReplies: [],
-        deliverable: null,
-        deliverableType: phase.deliverableType
-      })
-    : `You are ${agent.name}, ${agent.role}. Advise the founder directly.`;
-
-  const messages = trimmedTranscript.map(m => ({
-    role: m.role === 'user' ? 'user' : 'assistant',
-    content: m.text
-  }));
+  const messages = roundId
+    ? [{ role: 'user', content: promptText }]
+    : trimmedTranscript.map(m => ({
+        role: m.role === 'user' ? 'user' : 'assistant',
+        content: m.text
+      }));
 
   const agentMsg = {
-    id: `m_${Date.now()}_${agent.id}`,
+    id: existingMsg?.id || `m_${Date.now()}_${agent.id}`,
+    ...(roundId ? { roundId } : {}),
+    ...(existingMsg?.isRoundSummary ? { isRoundSummary: true } : {}),
     author: agent.name,
     agentId: agent.id,
     role: agent.shortRole,
     text: '',
     timestamp: Date.now(),
-    meta: null
+    meta: null,
+    isError: false
   };
 
-  msgs.push(agentMsg);
+  if (targetIdx !== -1) {
+    msgs[targetIdx] = agentMsg;
+  } else {
+    msgs.push(agentMsg);
+    targetIdx = msgs.length - 1;
+  }
   session.messages = msgs;
   session.updatedAt = Date.now();
 
@@ -254,10 +300,13 @@ export async function regenerateLastAgentReply({
       signal,
       meta: {
         agentId: agent.id,
-        action: 'chat',
+        action: existingMsg?.isRoundSummary ? 'round_summary' : (roundId ? 'deliberate' : 'chat'),
         venture,
         phase: phase.label,
-        founderText: promptText
+        founderText: promptText,
+        founderTurnCount: priorFounderTurns,
+        founderAnswer: promptText,
+        priorSpeakers: priorAgentReplies.map(p => p.agentName)
       }
     });
 
@@ -271,10 +320,12 @@ export async function regenerateLastAgentReply({
       if (!agentMsg.text) agentMsg.text = '*[Regeneration interrupted]*';
       if (onChunk) onChunk(agentMsg.id, agentMsg.text);
     } else {
-      if (!agentMsg.text) {
-        session.messages.pop();
-        await put('sessions', session);
+      if (!agentMsg.text && existingMsg) {
+        msgs[targetIdx] = existingMsg;
+      } else if (!agentMsg.text) {
+        msgs.splice(targetIdx, 1);
       }
+      await put('sessions', session);
       if (onAgentSpeakingChange) onAgentSpeakingChange(agent.id, false);
       throw err;
     }
@@ -544,7 +595,7 @@ export async function conveneDeliberationRound({
     }
 
     // Pacing delay between speakers (~400ms)
-    if (i < activeParticipants.length - 1 && !(signal?.aborted || sessionControl?.isStopped)) {
+    if (i < activeParticipants.length - 1 && !(signal?.aborted || sessionControl?.isStopped || sessionControl?.skipToChair)) {
       await new Promise(r => setTimeout(r, 400));
     }
   }
@@ -555,8 +606,8 @@ export async function conveneDeliberationRound({
   }
 
   // 4. The Chair "Round Summary"
-  // Run if not stopped cold without any speaker, or if founder skipped to chair
-  const shouldRunChair = !(signal?.aborted || sessionControl?.isStopped) || sessionControl?.skipToChair;
+  // Run if not stopped/aborted and at least one speaker replied or founder skipped to chair
+  const shouldRunChair = !(signal?.aborted || sessionControl?.isStopped);
   const hasSubstance = priorAgentReplies.length > 0 || sessionControl?.skipToChair;
 
   if (shouldRunChair && hasSubstance) {
@@ -628,14 +679,23 @@ export async function conveneDeliberationRound({
         }
       }
     } catch (err) {
-      console.error('The Chair Round Summary error:', err);
-      chairMsg.isError = true;
-      chairMsg.errorMessage = err.message;
-      if (!chairMsg.text) {
-        chairMsg.text = `*[Chair Round Summary Error: ${err.message}]*`;
+      if (err.name === 'AbortError' || signal?.aborted || sessionControl?.isStopped) {
+        if (!chairMsg.text) {
+          chairMsg.text = '*[Chair Round Summary stopped by founder]*';
+        } else {
+          chairMsg.text += ' *[Stopped]*';
+        }
+        if (onChunk) onChunk(chairMsg.id, chairMsg.text);
+      } else {
+        console.error('The Chair Round Summary error:', err);
+        chairMsg.isError = true;
+        chairMsg.errorMessage = err.message;
+        if (!chairMsg.text) {
+          chairMsg.text = `*[Chair Round Summary Error: ${err.message}]*`;
+        }
+        if (onChunk) onChunk(chairMsg.id, chairMsg.text);
+        if (onSpeakerError) onSpeakerError(chairMsg, err);
       }
-      if (onChunk) onChunk(chairMsg.id, chairMsg.text);
-      if (onSpeakerError) onSpeakerError(chairMsg, err);
     }
 
     const provider = await getProvider();
@@ -728,6 +788,7 @@ export async function challengeClaimWithDavid({
         action: 'challenge',
         venture,
         phase: phase.label,
+        agentName,
         targetSpeaker: agentName,
         claimText
       }
@@ -744,6 +805,7 @@ export async function challengeClaimWithDavid({
       if (onChunk) onChunk(challengeObj.id, challengeObj.text);
     } else {
       challengeObj.text += `\n\n*[Interrogation error: ${err.message}]*`;
+      await put('sessions', session);
       if (onChunk) onChunk(challengeObj.id, challengeObj.text);
       throw err;
     }
@@ -776,12 +838,38 @@ export async function retrySpeakerInRound({
   onDone,
   signal
 }) {
-  const targetMsg = (session.messages || []).find(m => m.id === messageId);
+  const msgs = session.messages || [];
+  const targetIdx = msgs.findIndex(m => m.id === messageId);
+  const targetMsg = targetIdx !== -1 ? msgs[targetIdx] : null;
   if (!targetMsg) {
     throw new Error(`Target message ${messageId} not found.`);
   }
 
   const agent = getAgent(targetMsg.agentId) || THE_CHAIR;
+  const roundId = targetMsg.roundId || targetMsg.retryPayload?.roundId || null;
+  const precedingMsgs = msgs.slice(0, targetIdx);
+
+  // Locate the founder prompt for this round (or last founder message before targetMsg)
+  let founderIdx = -1;
+  for (let i = precedingMsgs.length - 1; i >= 0; i--) {
+    if ((precedingMsgs[i].role === 'user' || precedingMsgs[i].author === 'Founder') && (!roundId || precedingMsgs[i].roundId === roundId)) {
+      founderIdx = i;
+      break;
+    }
+  }
+  const founderPrompt = (founderIdx !== -1 ? precedingMsgs[founderIdx].text : null)
+    || targetMsg.retryPayload?.founderText
+    || 'Please provide your analytical board assessment.';
+  const priorFounderTurns = founderIdx !== -1
+    ? precedingMsgs.slice(0, founderIdx).filter(m => m.role === 'user' || m.author === 'Founder').length
+    : 0;
+
+  const priorAgentReplies = roundId
+    ? precedingMsgs
+        .filter(m => m.roundId === roundId && m.role !== 'user' && m.agentId !== 'chair' && !m.isError && m.text)
+        .map(m => ({ agentName: m.author, shortRole: m.role, content: m.text }))
+    : [];
+
   targetMsg.isError = false;
   targetMsg.errorMessage = null;
   targetMsg.text = '';
@@ -795,16 +883,16 @@ export async function retrySpeakerInRound({
     systemPrompt = buildChairRoundSummaryPrompt({
       venture,
       phase: phase.id,
-      founderPrompt: `Retry deliberation summary`,
-      transcript: session.messages.filter(m => m.id !== messageId),
-      priorAgentReplies: []
+      founderPrompt,
+      transcript: precedingMsgs,
+      priorAgentReplies
     });
   } else if (typeof agent.systemPromptTemplate === 'function') {
     systemPrompt = agent.systemPromptTemplate({
       venture,
       phase: phase.id,
-      transcript: session.messages.filter(m => m.id !== messageId),
-      priorAgentReplies: [],
+      transcript: precedingMsgs,
+      priorAgentReplies,
       deliverableType: phase.deliverableType
     });
   } else {
@@ -814,13 +902,17 @@ export async function retrySpeakerInRound({
   try {
     const streamGen = stream({
       system: systemPrompt,
-      messages: [{ role: 'user', content: 'Please provide your analytical board assessment.' }],
+      messages: [{ role: 'user', content: founderPrompt }],
       signal,
       meta: {
         agentId: agent.id,
-        action: 'deliberate',
+        action: (targetMsg.isRoundSummary || targetMsg.agentId === 'chair') ? 'round_summary' : 'deliberate',
         venture,
-        phase: phase.label
+        phase: phase.label,
+        founderText: founderPrompt,
+        founderTurnCount: priorFounderTurns,
+        founderAnswer: founderPrompt,
+        priorSpeakers: priorAgentReplies.map(p => p.agentName)
       }
     });
 
@@ -831,8 +923,15 @@ export async function retrySpeakerInRound({
     }
   } catch (err) {
     targetMsg.isError = true;
-    targetMsg.errorMessage = err.message;
-    targetMsg.text = `*[Retry failed: ${err.message}]*`;
+    targetMsg.errorMessage = (signal?.aborted || err.name === 'AbortError')
+      ? 'Retry stopped by founder.'
+      : (err.message || 'Retry failed');
+    if (!targetMsg.text) {
+      targetMsg.text = (signal?.aborted || err.name === 'AbortError')
+        ? '*[Retry stopped by founder]*'
+        : `*[Retry failed: ${err.message}]*`;
+    }
+    await put('sessions', session);
     if (onChunk) onChunk(targetMsg.id, targetMsg.text);
     throw err;
   }
@@ -904,12 +1003,10 @@ export async function synthesizePhaseDeliverable({
     }
   } catch (err) {
     if (err.name === 'AbortError' || signal?.aborted) {
-      if (!fullContent) {
-        fullContent = '# Synthesis Interrupted\n\nThe Chair synthesis was stopped before completion.';
-      }
+      throw new DOMException('Synthesis canceled by founder', 'AbortError');
     } else {
       console.error('Synthesis error:', err);
-      fullContent += `\n\n*[Synthesis error: ${err.message}]*`;
+      throw err;
     }
   }
 

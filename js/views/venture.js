@@ -30,6 +30,7 @@ import {
   retrySpeakerInRound,
   deriveSessionTitle
 } from '../orchestrator.js';
+import { ttsPlayer } from '../tts.js';
 
 // Phase Empty State Motivating Copy (Full-Board Chamber)
 const EMPTY_STATES = {
@@ -80,6 +81,38 @@ function formatRelativeTime(timestamp) {
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
   if (diffSec < 604800) return `${Math.floor(diffSec / 86400)}d ago`;
   return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function formatRateLabel(rate) {
+  const num = Number(rate) || 1;
+  const formatted = num.toFixed(2).replace(/0$/, '').replace(/\.$/, '.0');
+  return `${formatted}x`;
+}
+
+async function copyToClipboard(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function render(container, params = {}) {
@@ -136,9 +169,11 @@ export async function render(container, params = {}) {
 
   // Mode and Target Agent determination from params or defaults
   const activeMode = params.mode === 'single' || params.agent ? 'single' : 'all';
-  const defaultAgentId = assignedAgentIds[0] || 'maya';
-  const activeTargetAgentId = params.agent || defaultAgentId;
-  const currentTargetAgent = getAgent(activeTargetAgentId) || phaseAgents[0] || DEFAULT_AGENTS[0];
+  const requestedAgent = params.agent ? getAgent(params.agent) : null;
+  const currentTargetAgent = (requestedAgent && assignedAgentIds.includes(requestedAgent.id))
+    ? requestedAgent
+    : (phaseAgents[0] || requestedAgent || DEFAULT_AGENTS[0]);
+  const activeTargetAgentId = currentTargetAgent.id;
 
   // Load Scoped Session Thread
   const activeSession = await getThreadSession(
@@ -454,23 +489,39 @@ function renderBoardroomTab({
           <!-- Prev / Next Navigation with Guard Text & Banner Synthesize -->
           <div class="flex flex-col items-end gap-2 shrink-0">
             <div class="flex items-center gap-2">
-              <a 
-                href="${prevPhase ? `#/venture/${venture.id}/boardroom?phase=${prevPhase.id}` : 'javascript:void(0)'}" 
-                class="btn btn-ghost text-xs py-1.5 px-3 border border-subtle ${!prevPhase ? 'opacity-40 cursor-not-allowed' : 'hover:border-slate-400'}"
-                ${!prevPhase ? 'aria-disabled="true"' : ''}
-              >
-                ← Prev Phase
-              </a>
+              ${prevPhase ? `
+                <a 
+                  href="#/venture/${venture.id}/boardroom?phase=${prevPhase.id}" 
+                  class="btn btn-ghost text-xs py-1.5 px-3 border border-subtle hover:border-slate-400"
+                >
+                  ← Prev Phase
+                </a>
+              ` : `
+                <span 
+                  class="btn btn-ghost text-xs py-1.5 px-3 border border-subtle opacity-40 cursor-not-allowed select-none"
+                  aria-disabled="true"
+                >
+                  ← Prev Phase
+                </span>
+              `}
               <button id="banner-synthesize-btn" class="btn btn-primary text-xs py-1.5 px-3 shadow-md">
                 Synthesize Memo
               </button>
-              <a 
-                href="${nextPhase ? `#/venture/${venture.id}/boardroom?phase=${nextPhase.id}` : 'javascript:void(0)'}" 
-                class="btn btn-ghost text-xs py-1.5 px-3 border border-subtle ${!nextPhase ? 'opacity-40 cursor-not-allowed' : 'hover:border-slate-400'}"
-                ${!nextPhase ? 'aria-disabled="true"' : ''}
-              >
-                Next Phase →
-              </a>
+              ${nextPhase ? `
+                <a 
+                  href="#/venture/${venture.id}/boardroom?phase=${nextPhase.id}" 
+                  class="btn btn-ghost text-xs py-1.5 px-3 border border-subtle hover:border-slate-400"
+                >
+                  Next Phase →
+                </a>
+              ` : `
+                <span 
+                  class="btn btn-ghost text-xs py-1.5 px-3 border border-subtle opacity-40 cursor-not-allowed select-none"
+                  aria-disabled="true"
+                >
+                  Next Phase →
+                </span>
+              `}
             </div>
             <span class="text-[10px] text-faint font-mono">
               You can return to any phase at any time — nothing is locked.
@@ -510,6 +561,56 @@ function renderBoardroomTab({
                 <span class="text-slate-300" id="transcript-mode-badge">
                   ${activeMode === 'single' ? `Direct Thread: ${currentTargetAgent.shortRole}` : 'Chamber Quorum'}
                 </span>
+              </div>
+            </div>
+
+            <!-- Boardroom TTS Audio Player Bar -->
+            <div id="tts-audio-player-bar" class="mb-4 p-2.5 sm:px-3.5 rounded-xl bg-base border border-subtle space-y-2 transition-colors">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <!-- Current Speaker Announcement Status -->
+                <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                  <span id="tts-speaker-badge" class="avatar w-7 h-7 text-[10px] agent-brass-bg agent-brass font-mono font-bold border border-brass/40 shrink-0">
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z" />
+                    </svg>
+                  </span>
+                  <div id="tts-eq-visualizer" class="hidden items-end gap-0.5 h-3.5 shrink-0" aria-hidden="true">
+                    <span class="tts-eq-bar w-0.5 h-full bg-brass-light rounded-full"></span>
+                    <span class="tts-eq-bar w-0.5 h-full bg-brass rounded-full" style="animation-delay: 0.15s"></span>
+                    <span class="tts-eq-bar w-0.5 h-full bg-brass-light rounded-full" style="animation-delay: 0.3s"></span>
+                    <span class="tts-eq-bar w-0.5 h-full bg-brass rounded-full" style="animation-delay: 0.45s"></span>
+                  </div>
+                  <div class="min-w-0">
+                    <div id="tts-announcement-title" class="text-xs font-semibold text-slate-200 truncate">
+                      Board Audio Player · Ready
+                    </div>
+                    <div id="tts-announcement-subtitle" class="text-[10px] font-mono text-muted truncate">
+                      Announces each speaking board member automatically or on demand
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Transport & Preference Controls -->
+                <div class="flex items-center gap-1.5 flex-wrap shrink-0">
+                  <button type="button" id="tts-play-pause-btn" class="btn btn-ghost text-[11px] py-1 px-2.5 border border-subtle text-slate-200 hover:border-brass/50" title="Play latest board remark or pause/resume">
+                    ▶ Play Latest
+                  </button>
+                  <button type="button" id="tts-skip-btn" class="btn btn-ghost text-[11px] py-1 px-2 border border-subtle text-muted hover:text-slate-100 hidden" title="Skip to next queued board member">
+                    ⏭ Skip
+                  </button>
+                  <button type="button" id="tts-stop-btn" class="btn btn-ghost text-[11px] py-1 px-2 border border-subtle text-muted hover:text-danger disabled:opacity-40" disabled title="Stop audio playback">
+                    ■ Stop
+                  </button>
+                  <button type="button" id="tts-rate-btn" class="btn btn-ghost text-[10px] font-mono py-1 px-2 border border-subtle text-muted hover:text-brass-light" title="Adjust playback speed">
+                    1.0x
+                  </button>
+                  <button type="button" id="tts-auto-toggle" class="btn btn-ghost text-[10px] font-mono py-1 px-2.5 border border-brass/40 bg-brass/10 text-brass-light" title="Automatically announce and read new board deliberations">
+                    Auto-Speak: ON
+                  </button>
+                </div>
+              </div>
+              <div class="w-full h-1 bg-panel rounded-full overflow-hidden">
+                <div id="tts-progress-fill" class="h-full bg-gradient-to-r from-brass to-brass-light transition-all duration-200" style="width: 0%"></div>
               </div>
             </div>
 
@@ -688,24 +789,25 @@ function renderBoardroomTab({
               ${seatedAgents.map(agent => {
                 const colorClass = `agent-${agent.color || 'cyan'}`;
                 const colorBgClass = `agent-${agent.color || 'cyan'}-bg`;
-                const isTargeted = activeMode === 'single' && activeTargetAgentId === agent.id;
+                const isChair = agent.id === 'chair';
+                const isTargeted = !isChair && activeMode === 'single' && activeTargetAgentId === agent.id;
 
                 return `
                   <div 
-                    class="director-table-card p-2.5 rounded-lg bg-base border ${isTargeted ? 'border-brass bg-brass/10 ring-1 ring-brass' : 'border-subtle'} flex items-center justify-between gap-2.5 transition-all cursor-pointer hover:border-slate-400" 
+                    class="director-table-card p-2.5 rounded-lg bg-base border ${isTargeted ? 'border-brass bg-brass/10 ring-1 ring-brass' : 'border-subtle'} flex items-center justify-between gap-2.5 transition-all ${isChair ? '' : 'cursor-pointer hover:border-slate-400'}" 
                     data-agent-id="${agent.id}"
-                    title="Click to direct inquiry to ${agent.name}"
+                    title="${isChair ? 'Board Chair & Milestone Synthesizer' : `Click to direct inquiry to ${escapeHtml(agent.name)}`}"
                   >
                     <div class="flex items-center gap-2.5 min-w-0">
                       <span class="avatar w-8 h-8 text-xs ${colorBgClass} ${colorClass} border-base font-mono font-bold shrink-0">
-                        ${agent.initials || agent.id.toUpperCase().slice(0, 2)}
+                        ${escapeHtml(agent.initials || agent.id.toUpperCase().slice(0, 2))}
                       </span>
                       <div class="min-w-0">
                         <div class="font-semibold text-xs text-slate-200 truncate flex items-center gap-1.5">
-                          <span>${agent.name}</span>
+                          <span>${escapeHtml(agent.name)}</span>
                           ${isTargeted ? '<span class="chip text-[8px] py-0 px-1 bg-brass text-base font-bold">1:1 Target</span>' : ''}
                         </div>
-                        <div class="text-[11px] text-muted truncate">${agent.shortRole}</div>
+                        <div class="text-[11px] text-muted truncate">${escapeHtml(agent.shortRole)}</div>
                       </div>
                     </div>
 
@@ -806,7 +908,12 @@ function renderGroupedMessages(messages, currentPhase, activeMode, rounds = []) 
               ${distinctSpeakers || 1} members
             </span>
           </div>
-          <span class="text-[10px] font-mono text-faint shrink-0">${timeAgo}</span>
+          <div class="flex items-center gap-2 shrink-0">
+            <button type="button" class="round-listen-btn btn btn-ghost text-[10px] py-0.5 px-2 border border-subtle text-brass-light hover:bg-brass/10 font-mono" data-round-id="${escapeHtml(msg.roundId)}" title="Listen to all speakers in this round">
+              🔊 Listen to Round
+            </button>
+            <span class="text-[10px] font-mono text-faint shrink-0">${timeAgo}</span>
+          </div>
         </div>
       `;
     }
@@ -872,7 +979,11 @@ function renderMessageBubble(msg, currentPhase) {
             <span>Round 2 → Continue Roundtable</span>
           </button>
 
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" class="msg-action-listen-btn btn btn-ghost text-[10px] py-1 px-2.5 border border-brass/40 text-brass-light hover:bg-brass/10" data-msg-id="${msg.id}" title="Listen to The Chair's Round Summary">
+              <span class="listen-icon mr-1">🔊</span>
+              <span class="listen-label">Listen</span>
+            </button>
             <button type="button" class="msg-action-copy-btn btn btn-ghost text-[10px] py-1 px-2.5 border border-subtle/80 hover:text-slate-100" data-msg-id="${msg.id}" title="Copy summary">
               <svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3" />
@@ -962,7 +1073,12 @@ function renderMessageBubble(msg, currentPhase) {
                   ⚡ Validation Interrogation
                 </span>
               </div>
-              <span class="text-[10px] font-mono text-faint">${formatRelativeTime(msg.challenge.timestamp)}</span>
+              <div class="flex items-center gap-2">
+                <button type="button" class="msg-action-challenge-listen-btn btn btn-ghost text-[10px] py-0.5 px-1.5 border border-amber-500/30 text-amber-300 hover:bg-amber-500/10" data-msg-id="${msg.id}" title="Listen to David's interrogation">
+                  🔊 Listen
+                </button>
+                <span class="text-[10px] font-mono text-faint">${formatRelativeTime(msg.challenge.timestamp)}</span>
+              </div>
             </div>
 
             <div class="text-[11px] text-muted italic border-l-2 border-amber-500/40 pl-2 leading-relaxed">
@@ -980,6 +1096,12 @@ function renderMessageBubble(msg, currentPhase) {
       ${!isFounder ? `
         <div class="actions-row pt-2 pl-8 border-t border-subtle/50 flex items-center justify-between text-[11px] text-muted flex-wrap gap-2">
           <div class="flex items-center gap-1.5 flex-wrap">
+            <!-- Listen button (Web Speech TTS) -->
+            <button type="button" class="msg-action-listen-btn btn btn-ghost text-[10px] py-1 px-2 border border-brass/40 text-brass-light hover:bg-brass/10 hover:border-brass font-medium" data-msg-id="${msg.id}" title="Hear this board member's advice aloud">
+              <span class="listen-icon mr-1">🔊</span>
+              <span class="listen-label">Listen</span>
+            </button>
+
             <!-- Challenge button (Validation Partner Interrogation) -->
             <button type="button" class="msg-action-challenge-btn btn btn-ghost text-[10px] py-1 px-2 border border-brass/40 text-brass-light hover:bg-brass/10 hover:border-brass font-medium" data-msg-id="${msg.id}" data-author="${escapeHtml(msg.author || '')}" title="David Okafor interrogates this assertion as a testable hypothesis with a kill criterion">
               <span class="mr-1">⚡</span>
@@ -994,13 +1116,15 @@ function renderMessageBubble(msg, currentPhase) {
               <span>Copy</span>
             </button>
 
-            <!-- Regenerate -->
-            <button type="button" class="msg-action-regen-btn btn btn-ghost text-[10px] py-1 px-2 border border-subtle/60 hover:text-brass-light" data-msg-id="${msg.id}" data-agent-id="${msg.agentId || ''}" title="Regenerate this response">
-              <svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-              </svg>
-              <span>Regenerate</span>
-            </button>
+            ${msg.agentId !== 'chair' && msg.role !== 'chair' ? `
+              <!-- Regenerate -->
+              <button type="button" class="msg-action-regen-btn btn btn-ghost text-[10px] py-1 px-2 border border-subtle/60 hover:text-brass-light" data-msg-id="${msg.id}" data-agent-id="${msg.agentId || ''}" title="Regenerate this response">
+                <svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                </svg>
+                <span>Regenerate</span>
+              </button>
+            ` : ''}
 
             <!-- Ask another member about this -->
             <button type="button" class="msg-action-cross-ask-btn btn btn-ghost text-[10px] py-1 px-2 border border-subtle/60 hover:text-slate-100" data-msg-id="${msg.id}" title="Quote this remark to another director">
@@ -1078,7 +1202,6 @@ function wireBoardroomChamber({
   const sessionStopBtn = document.getElementById('session-stop-btn');
   const transcriptHeaderTitle = document.getElementById('transcript-header-title');
   const transcriptModeBadge = document.getElementById('transcript-mode-badge');
-  const composerFooterHint = document.getElementById('composer-footer-hint');
 
   // Render "Who's in the room?" pre-session sheet
   function renderRoomParticipantsSheet() {
@@ -1214,6 +1337,7 @@ function wireBoardroomChamber({
   sessionStopBtn?.addEventListener('click', () => {
     sessionControl.isStopped = true;
     sessionControl.pauseAfterCurrent = false;
+    ttsPlayer.stop();
     if (activeAbortController) {
       activeAbortController.abort();
     }
@@ -1294,8 +1418,19 @@ function wireBoardroomChamber({
   // Wire starter pitch button in empty state
   wireStarterBtn();
 
+  function syncBoardroomUrl() {
+    const url = new URL(window.location.href);
+    if (activeMode === 'single') {
+      url.hash = `#/venture/${venture.id}/boardroom?phase=${currentPhase.id}&mode=single&agent=${targetAgentId}`;
+    } else {
+      url.hash = `#/venture/${venture.id}/boardroom?phase=${currentPhase.id}`;
+    }
+    history.replaceState(null, '', url.href);
+  }
+
   // Update Mode UI Elements
   function updateModeUI() {
+    const composerFooterHint = document.getElementById('composer-footer-hint');
     if (activeMode === 'all') {
       modeTabAll?.classList.add('bg-brass', 'text-base', 'font-bold', 'shadow-sm');
       modeTabAll?.classList.remove('text-muted');
@@ -1306,6 +1441,11 @@ function wireBoardroomChamber({
       inlineAgentPicker?.classList.remove('flex');
       roomParticipantsSheet?.classList.remove('hidden');
 
+      directorCards.forEach(card => {
+        card.classList.remove('border-brass', 'bg-brass/10', 'ring-1', 'ring-brass');
+        card.classList.add('border-subtle');
+      });
+
       if (transcriptHeaderTitle) transcriptHeaderTitle.textContent = 'Full Board Deliberation Record';
       if (transcriptModeBadge) transcriptModeBadge.textContent = 'Chamber Quorum';
       if (composerFooterHint) composerFooterHint.textContent = 'Multi-agent sequential deliberation · Quorum active';
@@ -1313,6 +1453,7 @@ function wireBoardroomChamber({
       if (activeSend?.querySelector('span')) activeSend.querySelector('span').textContent = 'Send to Board';
       if (textarea) textarea.placeholder = 'Pitch an assumption, challenge a director, or clarify market data...';
       renderRoomParticipantsSheet();
+      syncBoardroomUrl();
     } else {
       modeTabSingle?.classList.add('bg-brass', 'text-base', 'font-bold', 'shadow-sm');
       modeTabSingle?.classList.remove('text-muted');
@@ -1323,30 +1464,18 @@ function wireBoardroomChamber({
       inlineAgentPicker?.classList.add('flex');
       roomParticipantsSheet?.classList.add('hidden');
 
-      if (transcriptHeaderTitle) transcriptHeaderTitle.textContent = `1:1 Consultation with ${targetAgent.name}`;
-      if (transcriptModeBadge) transcriptModeBadge.textContent = `Direct Thread: ${targetAgent.shortRole}`;
-      if (composerFooterHint) composerFooterHint.textContent = `1:1 Consultation with ${targetAgent.name} · Real-time streaming`;
       const activeSend = document.getElementById('composer-send-btn');
       if (activeSend) {
         activeSend.disabled = false;
         activeSend.classList.remove('opacity-50', 'cursor-not-allowed');
-        if (activeSend.querySelector('span')) activeSend.querySelector('span').textContent = `Send to ${targetAgent.name}`;
       }
-      if (textarea) textarea.placeholder = `Ask ${targetAgent.name} (${targetAgent.shortRole}) a direct question or challenge...`;
+      updateAgentPickerUI();
     }
-
-    // Reflect in URL without full reload
-    const url = new URL(window.location.href);
-    if (activeMode === 'single') {
-      url.hash = `#/venture/${venture.id}/boardroom?phase=${currentPhase.id}&mode=single&agent=${targetAgentId}`;
-    } else {
-      url.hash = `#/venture/${venture.id}/boardroom?phase=${currentPhase.id}`;
-    }
-    history.replaceState(null, '', url.href);
   }
 
   // Update Agent Picker visual selection
   function updateAgentPickerUI() {
+    const composerFooterHint = document.getElementById('composer-footer-hint');
     pickerChips.forEach(chip => {
       const chipAgentId = chip.getAttribute('data-picker-agent');
       if (chipAgentId === targetAgentId) {
@@ -1373,10 +1502,13 @@ function wireBoardroomChamber({
     const activeSend = document.getElementById('composer-send-btn');
     if (activeSend?.querySelector('span')) activeSend.querySelector('span').textContent = `Send to ${targetAgent.name}`;
     if (textarea) textarea.placeholder = `Ask ${targetAgent.name} (${targetAgent.shortRole}) a direct question or challenge...`;
+
+    syncBoardroomUrl();
   }
 
   // Switch Thread Session
   async function switchThread(agentScope) {
+    ttsPlayer.stop();
     activeSession = await getThreadSession(venture.id, currentPhase.id, agentScope);
     renderFeed();
     markAwaitingFounder();
@@ -1409,6 +1541,7 @@ function wireBoardroomChamber({
     } else {
       transcriptFeed.innerHTML = renderGroupedMessages(msgs, currentPhase, activeMode, activeSession.rounds || []);
       wireTranscriptActions();
+      renderTTSPlayerState(ttsPlayer.getState());
     }
 
     transcriptFeed.scrollTop = transcriptFeed.scrollHeight;
@@ -1478,6 +1611,7 @@ function wireBoardroomChamber({
     `;
 
     document.getElementById('composer-stop-btn')?.addEventListener('click', () => {
+      ttsPlayer.stop();
       if (activeAbortController) {
         activeAbortController.abort();
       }
@@ -1564,6 +1698,11 @@ function wireBoardroomChamber({
     // Remove any prior error bubble
     document.querySelector('.inline-error-bubble')?.remove();
 
+    if (ttsPlayer.autoSpeak) {
+      ttsPlayer.unlockFromGesture();
+      ttsPlayer.stop();
+    }
+
     if (activeMode === 'single') {
       showStopButton();
       // 1:1 Single-Agent Execution
@@ -1580,17 +1719,25 @@ function wireBoardroomChamber({
           },
           onMessageStart: (agentMsg) => {
             appendMessageBubble(agentMsg);
+            ttsPlayer.startLiveSpeaker(agentMsg);
           },
           onChunk: (msgId, fullChunkText) => {
             updateMessageBubble(msgId, fullChunkText);
+            ttsPlayer.updateLiveSpeakerText(msgId, fullChunkText);
           },
           onMessageDone: (agentMsg) => {
             finalizeMessageBubble(agentMsg);
+            ttsPlayer.finishLiveSpeaker(agentMsg);
           }
         });
       } catch (err) {
-        console.error('Single-agent chat error:', err);
-        renderInlineError(err, text);
+        ttsPlayer.stop();
+        if (err?.name !== 'AbortError') {
+          console.error('Single-agent chat error:', err);
+          renderInlineError(err, text);
+        } else {
+          renderFeed();
+        }
       } finally {
         finishTurn();
       }
@@ -1633,20 +1780,29 @@ function wireBoardroomChamber({
           },
           onSpeakerStart: (agentMsg) => {
             appendMessageBubble(agentMsg);
+            ttsPlayer.startLiveSpeaker(agentMsg);
           },
           onChunk: (msgId, fullChunkText) => {
             updateMessageBubble(msgId, fullChunkText);
+            ttsPlayer.updateLiveSpeakerText(msgId, fullChunkText);
           },
           onSpeakerDone: (agentMsg) => {
             finalizeMessageBubble(agentMsg);
+            ttsPlayer.finishLiveSpeaker(agentMsg);
           },
           onSpeakerError: (agentMsg) => {
             finalizeMessageBubble(agentMsg);
+            ttsPlayer.finishLiveSpeaker(agentMsg);
           }
         });
       } catch (err) {
-        console.error('Multi-agent deliberation error:', err);
-        renderInlineError(err, text);
+        ttsPlayer.stop();
+        if (err?.name !== 'AbortError') {
+          console.error('Multi-agent deliberation error:', err);
+          renderInlineError(err, text);
+        } else {
+          renderFeed();
+        }
       } finally {
         finishTurn();
       }
@@ -1704,7 +1860,9 @@ function wireBoardroomChamber({
       }
     }
 
-    const boardReplied = lastFounderIdx !== -1 && msgs.length - 1 > lastFounderIdx;
+    const boardReplied =
+      lastFounderIdx !== -1 &&
+      msgs.slice(lastFounderIdx + 1).some(m => !m.isError);
     if (!boardReplied) {
       setAwaitingFounder(false);
       return;
@@ -1782,10 +1940,11 @@ function wireBoardroomChamber({
       return;
     }
     wireTranscriptActions();
+    renderTTSPlayerState(ttsPlayer.getState());
   }
 
   // Render Inline Error Bubble with Retry & Settings Link
-  function renderInlineError(err, originalText) {
+  function renderInlineError(err, originalText, onRetry = null) {
     if (!transcriptFeed) return;
 
     const errorHtml = `
@@ -1819,7 +1978,11 @@ function wireBoardroomChamber({
     const retryBtn = transcriptFeed.querySelector('.retry-chat-btn');
     retryBtn?.addEventListener('click', () => {
       document.querySelector('.inline-error-bubble')?.remove();
-      triggerSend(originalText);
+      if (typeof onRetry === 'function') {
+        onRetry();
+      } else {
+        triggerSend(originalText);
+      }
     });
   }
 
@@ -1833,14 +1996,62 @@ function wireBoardroomChamber({
         const targetMsg = (activeSession.messages || []).find(m => m.id === msgId);
         const bubble = document.getElementById(msgId);
         const text = targetMsg?.text || bubble?.querySelector('.message-body')?.innerText || '';
-        if (text) {
-          await navigator.clipboard.writeText(text);
+        if (text && await copyToClipboard(text)) {
           const span = btn.querySelector('span');
           if (span) {
             const original = span.textContent;
             span.textContent = '✓ Copied!';
             setTimeout(() => { span.textContent = original; }, 2000);
           }
+        }
+      };
+    });
+
+    // Listen button on individual agent / Chair messages
+    const listenBtns = document.querySelectorAll('.msg-action-listen-btn');
+    listenBtns.forEach(btn => {
+      btn.onclick = () => {
+        const msgId = btn.getAttribute('data-msg-id');
+        const state = ttsPlayer.getState();
+        if (state.status !== 'idle' && state.currentItem?.msgId === msgId) {
+          ttsPlayer.stop();
+          return;
+        }
+        const targetMsg = (activeSession.messages || []).find(m => m.id === msgId);
+        if (targetMsg) {
+          ttsPlayer.unlockFromGesture();
+          ttsPlayer.speakMessage(targetMsg);
+        }
+      };
+    });
+
+    // Listen button on David's inline Validation Interrogation
+    const challengeListenBtns = document.querySelectorAll('.msg-action-challenge-listen-btn');
+    challengeListenBtns.forEach(btn => {
+      btn.onclick = () => {
+        const msgId = btn.getAttribute('data-msg-id');
+        const state = ttsPlayer.getState();
+        if (state.status !== 'idle' && state.currentItem?.msgId === `${msgId}_challenge`) {
+          ttsPlayer.stop();
+          return;
+        }
+        const targetMsg = (activeSession.messages || []).find(m => m.id === msgId);
+        if (targetMsg?.challenge) {
+          ttsPlayer.unlockFromGesture();
+          ttsPlayer.speakChallenge(targetMsg);
+        }
+      };
+    });
+
+    // Listen to entire round button on session header bar
+    const roundListenBtns = document.querySelectorAll('.round-listen-btn');
+    roundListenBtns.forEach(btn => {
+      btn.onclick = () => {
+        const roundId = btn.getAttribute('data-round-id');
+        const roundMsgs = (activeSession.messages || []).filter(m => m.roundId === roundId);
+        if (roundMsgs.length > 0) {
+          ttsPlayer.unlockFromGesture();
+          ttsPlayer.speakRound(roundMsgs);
         }
       };
     });
@@ -1862,7 +2073,12 @@ function wireBoardroomChamber({
         showStopButton('David Okafor is interrogating claim...');
         activeAbortController = new AbortController();
         setAgentSpeakingState('david', true);
+        if (ttsPlayer.autoSpeak) {
+          ttsPlayer.unlockFromGesture();
+          ttsPlayer.stop();
+        }
 
+        const challengeAudioId = `${msgId}_challenge`;
         try {
           await challengeClaimWithDavid({
             venture,
@@ -1872,18 +2088,34 @@ function wireBoardroomChamber({
             claimText,
             session: activeSession,
             signal: activeAbortController.signal,
-            onStart: () => {
+            onStart: (challengeObj) => {
               renderFeed();
+              ttsPlayer.startLiveSpeaker({
+                id: challengeAudioId,
+                agentId: 'david',
+                author: 'David Okafor',
+                role: 'Validation Partner',
+                text: ''
+              });
             },
             onChunk: (_chId, fullText) => {
               updateChallengeBubble(msgId, fullText);
+              ttsPlayer.updateLiveSpeakerText(challengeAudioId, fullText);
             },
-            onDone: () => {
+            onDone: (challengeObj) => {
               renderFeed();
+              ttsPlayer.finishLiveSpeaker({
+                id: challengeAudioId,
+                agentId: 'david',
+                author: 'David Okafor',
+                role: 'Validation Partner',
+                text: challengeObj?.text || ''
+              });
             }
           });
         } catch (err) {
           console.error('Challenge error:', err);
+          ttsPlayer.stop();
           renderFeed();
         } finally {
           setAgentSpeakingState('david', false);
@@ -1906,6 +2138,10 @@ function wireBoardroomChamber({
         showStopButton(`Retrying ${targetMsg.author || 'Director'}...`);
         activeAbortController = new AbortController();
         if (targetMsg.agentId) setAgentSpeakingState(targetMsg.agentId, true);
+        if (ttsPlayer.autoSpeak) {
+          ttsPlayer.unlockFromGesture();
+          ttsPlayer.stop();
+        }
 
         try {
           await retrySpeakerInRound({
@@ -1914,18 +2150,22 @@ function wireBoardroomChamber({
             messageId: msgId,
             session: activeSession,
             signal: activeAbortController.signal,
-            onStart: () => {
+            onStart: (m) => {
               renderFeed();
+              ttsPlayer.startLiveSpeaker(m || targetMsg);
             },
             onChunk: (mId, fullChunkText) => {
               updateMessageBubble(mId, fullChunkText);
+              ttsPlayer.updateLiveSpeakerText(mId, fullChunkText);
             },
             onDone: (retriedMsg) => {
               finalizeMessageBubble(retriedMsg);
+              ttsPlayer.finishLiveSpeaker(retriedMsg);
             }
           });
         } catch (err) {
           console.error('Retry speaker error:', err);
+          ttsPlayer.stop();
           renderFeed();
         } finally {
           if (targetMsg.agentId) setAgentSpeakingState(targetMsg.agentId, false);
@@ -1960,31 +2200,56 @@ function wireBoardroomChamber({
     regenBtns.forEach(btn => {
       btn.onclick = async () => {
         if (isGenerating) return;
+        const msgId = btn.getAttribute('data-msg-id');
         const agentId = btn.getAttribute('data-agent-id') || targetAgentId;
 
-        isGenerating = true;
-        if (textarea) textarea.disabled = true;
-        showStopButton();
-        activeAbortController = new AbortController();
+        const runRegen = async () => {
+          if (isGenerating) return;
+          isGenerating = true;
+          if (textarea) textarea.disabled = true;
+          showStopButton();
+          activeAbortController = new AbortController();
+          if (ttsPlayer.autoSpeak) {
+            ttsPlayer.unlockFromGesture();
+            ttsPlayer.stop();
+          }
 
-        try {
-          await regenerateLastAgentReply({
-            venture,
-            phase: currentPhase,
-            targetAgentId: agentId,
-            session: activeSession,
-            signal: activeAbortController.signal,
-            onAgentSpeakingChange: (id, isSpeaking) => setAgentSpeakingState(id, isSpeaking),
-            onMessageStart: () => renderFeed(),
-            onChunk: (msgId, fullChunkText) => updateMessageBubble(msgId, fullChunkText),
-            onMessageDone: () => renderFeed()
-          });
-        } catch (err) {
-          console.error('Regenerate error:', err);
-          renderInlineError(err, lastUserText);
-        } finally {
-          finishTurn();
-        }
+          try {
+            await regenerateLastAgentReply({
+              venture,
+              phase: currentPhase,
+              targetAgentId: agentId,
+              messageId: msgId,
+              session: activeSession,
+              signal: activeAbortController.signal,
+              onAgentSpeakingChange: (id, isSpeaking) => setAgentSpeakingState(id, isSpeaking),
+              onMessageStart: (agentMsg) => {
+                renderFeed();
+                ttsPlayer.startLiveSpeaker(agentMsg);
+              },
+              onChunk: (targetId, fullChunkText) => {
+                updateMessageBubble(targetId, fullChunkText);
+                ttsPlayer.updateLiveSpeakerText(targetId, fullChunkText);
+              },
+              onMessageDone: (agentMsg) => {
+                renderFeed();
+                ttsPlayer.finishLiveSpeaker(agentMsg);
+              }
+            });
+          } catch (err) {
+            ttsPlayer.stop();
+            renderFeed();
+            if (err?.name !== 'AbortError') {
+              console.error('Regenerate error:', err);
+              renderInlineError(err, lastUserText, runRegen);
+            }
+          } finally {
+            setAgentSpeakingState(agentId, false);
+            finishTurn();
+          }
+        };
+
+        await runRegen();
       };
     });
 
@@ -2003,13 +2268,13 @@ function wireBoardroomChamber({
         // Switch to next active member
         const otherAgents = phaseAgents.filter(a => a.id !== (targetMsg?.agentId || targetAgentId));
         const nextAgent = otherAgents[0] || phaseAgents[0];
+        if (!nextAgent) return;
 
         activeMode = 'single';
         targetAgentId = nextAgent.id;
         targetAgent = nextAgent;
 
         updateModeUI();
-        updateAgentPickerUI();
         switchThread(targetAgentId).then(() => {
           if (textarea) {
             textarea.value = `${agentName} stated: "${excerpt}..." What is your analytical perspective on this?`;
@@ -2044,6 +2309,202 @@ function wireBoardroomChamber({
       };
     });
   }
+
+  // Wire Boardroom Web Speech API Audio Player Bar
+  const ttsBar = document.getElementById('tts-audio-player-bar');
+  const ttsSpeakerBadge = document.getElementById('tts-speaker-badge');
+  const ttsEqVisualizer = document.getElementById('tts-eq-visualizer');
+  const ttsTitle = document.getElementById('tts-announcement-title');
+  const ttsSubtitle = document.getElementById('tts-announcement-subtitle');
+  const ttsPlayPauseBtn = document.getElementById('tts-play-pause-btn');
+  const ttsSkipBtn = document.getElementById('tts-skip-btn');
+  const ttsStopBtn = document.getElementById('tts-stop-btn');
+  const ttsRateBtn = document.getElementById('tts-rate-btn');
+  const ttsAutoToggle = document.getElementById('tts-auto-toggle');
+  const ttsProgressFill = document.getElementById('tts-progress-fill');
+
+  function renderTTSPlayerState(ttsState) {
+    if (!ttsBar) return;
+
+    if (!ttsState.supported) {
+      if (ttsTitle) ttsTitle.textContent = 'Speech Synthesis Unavailable';
+      if (ttsSubtitle) ttsSubtitle.textContent = 'Your browser does not support the Web Speech API.';
+      if (ttsPlayPauseBtn) ttsPlayPauseBtn.disabled = true;
+      if (ttsAutoToggle) ttsAutoToggle.disabled = true;
+      if (ttsRateBtn) ttsRateBtn.disabled = true;
+      return;
+    }
+
+    const { status, currentItem, queueLength, autoSpeak, rate } = ttsState;
+
+    if (ttsRateBtn) {
+      ttsRateBtn.textContent = formatRateLabel(rate);
+    }
+
+    if (ttsAutoToggle) {
+      ttsAutoToggle.textContent = autoSpeak ? 'Auto-Speak: ON' : 'Auto-Speak: OFF';
+      ttsAutoToggle.className = autoSpeak
+        ? 'btn btn-ghost text-[10px] font-mono py-1 px-2.5 border border-brass/40 bg-brass/10 text-brass-light'
+        : 'btn btn-ghost text-[10px] font-mono py-1 px-2.5 border border-subtle text-muted hover:text-slate-200';
+    }
+
+    if (status === 'idle' || !currentItem) {
+      ttsBar.classList.remove('border-brass/60', 'bg-brass/5');
+      ttsBar.classList.add('border-subtle', 'bg-base');
+      if (ttsEqVisualizer) {
+        ttsEqVisualizer.classList.add('hidden');
+        ttsEqVisualizer.classList.remove('flex');
+      }
+      if (ttsSpeakerBadge) {
+        ttsSpeakerBadge.className = 'avatar w-7 h-7 text-[10px] agent-brass-bg agent-brass font-mono font-bold border border-brass/40 shrink-0';
+        ttsSpeakerBadge.innerHTML = `
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z" />
+          </svg>
+        `;
+      }
+      if (ttsTitle) ttsTitle.textContent = 'Board Audio Player · Ready';
+      if (ttsSubtitle) {
+        ttsSubtitle.textContent = autoSpeak
+          ? 'Auto-announce active — each board member speaks their deliberation aloud'
+          : 'Auto-announce paused — click Listen on any director remark or Play Latest';
+      }
+      if (ttsPlayPauseBtn) ttsPlayPauseBtn.textContent = '▶ Play Latest';
+      if (ttsSkipBtn) ttsSkipBtn.classList.add('hidden');
+      if (ttsStopBtn) ttsStopBtn.disabled = true;
+      if (ttsProgressFill) ttsProgressFill.style.width = '0%';
+    } else {
+      const color = currentItem.color || 'brass';
+      ttsBar.classList.add('border-brass/60', 'bg-brass/5');
+      ttsBar.classList.remove('border-subtle', 'bg-base');
+
+      if (ttsSpeakerBadge) {
+        ttsSpeakerBadge.className = `avatar w-7 h-7 text-[10px] agent-${color}-bg agent-${color} font-mono font-bold border border-current shrink-0`;
+        ttsSpeakerBadge.textContent = currentItem.initials || 'BR';
+      }
+
+      if (ttsEqVisualizer) {
+        if (status === 'playing') {
+          ttsEqVisualizer.classList.remove('hidden');
+          ttsEqVisualizer.classList.add('flex');
+        } else {
+          ttsEqVisualizer.classList.add('hidden');
+          ttsEqVisualizer.classList.remove('flex');
+        }
+      }
+
+      const prefix = status === 'paused' ? 'Paused' : 'Announcing';
+      if (ttsTitle) {
+        ttsTitle.textContent = `${prefix}: ${currentItem.author}`;
+      }
+
+      const total = Math.max(1, currentItem.totalChunks);
+      const step = Math.min(total, currentItem.chunkIndex + 1);
+      const queueLabel = queueLength > 0 ? ` · ${queueLength} queued` : '';
+      const streamLabel = currentItem.isLiveStreaming ? ' · Live' : '';
+      if (ttsSubtitle) {
+        ttsSubtitle.textContent = `${currentItem.role} · Part ${step} of ${total}${streamLabel}${queueLabel}`;
+      }
+
+      if (ttsPlayPauseBtn) {
+        ttsPlayPauseBtn.textContent = status === 'playing' ? '⏸ Pause' : '▶ Resume';
+      }
+      if (ttsSkipBtn) {
+        if (queueLength > 0) {
+          ttsSkipBtn.classList.remove('hidden');
+        } else {
+          ttsSkipBtn.classList.add('hidden');
+        }
+      }
+      if (ttsStopBtn) ttsStopBtn.disabled = false;
+      if (ttsProgressFill) {
+        const pct = Math.min(100, Math.max(8, Math.round((step / total) * 100)));
+        ttsProgressFill.style.width = `${pct}%`;
+      }
+    }
+
+    // Highlight active speaking message bubble in transcript
+    document.querySelectorAll('.message-bubble').forEach(el => {
+      const id = el.getAttribute('data-msg-id');
+      const isActive = status !== 'idle' && currentItem && currentItem.msgId === id;
+      if (isActive) {
+        el.classList.add('is-tts-speaking-bubble');
+      } else {
+        el.classList.remove('is-tts-speaking-bubble');
+      }
+
+      const listenBtn = el.querySelector('.msg-action-listen-btn');
+      if (listenBtn) {
+        const iconEl = listenBtn.querySelector('.listen-icon');
+        const labelEl = listenBtn.querySelector('.listen-label');
+        if (isActive) {
+          if (iconEl) iconEl.textContent = '■';
+          if (labelEl) labelEl.textContent = 'Stop';
+        } else {
+          if (iconEl) iconEl.textContent = '🔊';
+          if (labelEl) labelEl.textContent = 'Listen';
+        }
+      }
+
+      const challengeListenBtn = el.querySelector('.msg-action-challenge-listen-btn');
+      if (challengeListenBtn) {
+        const isChallengeActive = status !== 'idle' && currentItem && currentItem.msgId === `${id}_challenge`;
+        challengeListenBtn.textContent = isChallengeActive ? '■ Stop' : '🔊 Listen';
+      }
+    });
+  }
+
+  const unsubscribeTTS = ttsPlayer.subscribe(renderTTSPlayerState);
+  ttsPlayer.init().then(() => renderTTSPlayerState(ttsPlayer.getState()));
+
+  ttsPlayPauseBtn?.addEventListener('click', () => {
+    const state = ttsPlayer.getState();
+    ttsPlayer.unlockFromGesture();
+    if (state.status === 'playing') {
+      ttsPlayer.pause();
+    } else if (state.status === 'paused') {
+      ttsPlayer.resume();
+    } else {
+      const msgs = activeSession.messages || [];
+      const latestSpeakable = [...msgs]
+        .reverse()
+        .find(m => m.role !== 'user' && m.author !== 'Founder' && !m.isError && (m.text || m.content || '').trim());
+      if (latestSpeakable) {
+        ttsPlayer.speakMessage(latestSpeakable);
+      } else if (ttsSubtitle) {
+        ttsSubtitle.textContent = 'No board member deliberation to play yet — send a prompt first.';
+      }
+    }
+  });
+
+  ttsSkipBtn?.addEventListener('click', () => ttsPlayer.skipNext());
+  ttsStopBtn?.addEventListener('click', () => ttsPlayer.stop());
+  ttsRateBtn?.addEventListener('click', async () => {
+    await ttsPlayer.cycleRate();
+  });
+  ttsAutoToggle?.addEventListener('click', async () => {
+    ttsPlayer.unlockFromGesture();
+    await ttsPlayer.setAutoSpeak(!ttsPlayer.autoSpeak);
+  });
+
+  const onRefreshFeed = () => {
+    renderFeed();
+    markAwaitingFounder();
+  };
+  window.addEventListener('boardroom:refresh-feed', onRefreshFeed);
+
+  // Clean up active generations, TTS playback & listeners when navigating away from this view
+  const onLeaveBoardroom = () => {
+    sessionControl.isStopped = true;
+    sessionControl.pauseAfterCurrent = false;
+    if (activeAbortController) {
+      activeAbortController.abort();
+    }
+    window.removeEventListener('boardroom:refresh-feed', onRefreshFeed);
+    unsubscribeTTS();
+    ttsPlayer.stop();
+  };
+  window.addEventListener('hashchange', onLeaveBoardroom, { once: true });
 
   // Reflect any existing "board awaiting founder" state on initial load
   markAwaitingFounder();
@@ -2083,7 +2544,10 @@ function wireSynthesisTriggers(venture, currentPhase, activeSession) {
     }
     if (copyBtn) copyBtn.classList.add('hidden');
     if (doneBtn) doneBtn.classList.add('hidden');
-    if (stopBtn) stopBtn.classList.remove('hidden');
+    if (stopBtn) {
+      stopBtn.textContent = 'Cancel Synthesis';
+      stopBtn.classList.remove('hidden');
+    }
 
     synthesisAbortController = new AbortController();
 
@@ -2126,18 +2590,29 @@ function wireSynthesisTriggers(venture, currentPhase, activeSession) {
         stageCount.textContent = `${(venture.completedPhases || []).length}/4`;
       }
 
-      // Update Deliverables tab count
+      // Update Deliverables tab count accurately (re-synthesis updates in place)
       const delivBadge = document.getElementById('deliverables-tab-badge');
       if (delivBadge) {
-        const count = parseInt(delivBadge.textContent || '0', 10);
-        delivBadge.textContent = `${count + 1}`;
+        const allDelivs = await getAll('deliverables');
+        const count = allDelivs.filter(d => d.ventureId === venture.id).length;
+        delivBadge.textContent = `${count}`;
       }
 
+      window.dispatchEvent(new CustomEvent('boardroom:refresh-feed'));
       window.dispatchEvent(new CustomEvent('boardroom:sync'));
 
     } catch (err) {
-      if (err.name !== 'AbortError') {
+      if (err?.name !== 'AbortError') {
         console.error('Synthesis failed:', err);
+        if (streamIndicator) streamIndicator.classList.add('hidden');
+        if (statusChip) {
+          statusChip.textContent = 'Synthesis Failed';
+          statusChip.className = 'chip text-[10px] py-0 px-2 bg-danger/20 text-danger border-danger/40 uppercase font-mono';
+        }
+        if (stopBtn) stopBtn.textContent = 'Close';
+        if (streamContent) {
+          streamContent.innerHTML = `<div class="p-4 rounded-lg border border-danger/40 bg-danger/10 text-danger text-xs font-mono">Synthesis error: ${escapeHtml(err?.message || 'Unable to generate executive memo.')}</div>`;
+        }
       }
     }
   }
@@ -2201,15 +2676,28 @@ function wireSynthesisTriggers(venture, currentPhase, activeSession) {
   cardBtns.forEach(btn => btn.addEventListener('click', openSynthesis));
 
   closeBtn?.addEventListener('click', closeSynthesis);
-  stopBtn?.addEventListener('click', () => {
-    if (synthesisAbortController) synthesisAbortController.abort();
-    modal.classList.add('hidden');
-    document.body.classList.remove('overflow-hidden');
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) closeSynthesis();
   });
+  stopBtn?.addEventListener('click', closeSynthesis);
+
+  const onKeyDown = (e) => {
+    if (e.key === 'Escape' && !modal.classList.contains('hidden')) {
+      closeSynthesis();
+    }
+  };
+  window.addEventListener('keydown', onKeyDown);
+
+  window.addEventListener('hashchange', () => {
+    window.removeEventListener('keydown', onKeyDown);
+    if (synthesisAbortController) {
+      synthesisAbortController.abort();
+    }
+    document.body.classList.remove('overflow-hidden');
+  }, { once: true });
 
   copyBtn?.addEventListener('click', async () => {
-    if (synthesizedDeliverable?.content) {
-      await navigator.clipboard.writeText(synthesizedDeliverable.content);
+    if (synthesizedDeliverable?.content && await copyToClipboard(synthesizedDeliverable.content)) {
       const span = copyBtn.querySelector('span') || copyBtn;
       const prevText = span.textContent;
       span.textContent = '✓ Copied!';
@@ -2328,8 +2816,7 @@ function wireDeliverablesTab(venture, deliverables) {
     btn.addEventListener('click', async () => {
       const id = btn.getAttribute('data-deliv-id');
       const deliv = deliverables.find(d => d.id === id);
-      if (deliv && deliv.content) {
-        await navigator.clipboard.writeText(deliv.content);
+      if (deliv && deliv.content && await copyToClipboard(deliv.content)) {
         const span = btn.querySelector('span');
         if (span) {
           const original = span.textContent;
@@ -2422,11 +2909,13 @@ function wireHeaderRename(venture, topbarVenture) {
       if (newName) {
         venture.name = newName;
         await saveVenture(venture);
+        await setSetting('active_venture_name', newName);
         displayName.textContent = newName;
         if (topbarVenture) topbarVenture.textContent = newName;
         displayName.classList.remove('hidden');
         editBtn.classList.remove('hidden');
         editContainer.classList.add('hidden');
+        window.dispatchEvent(new CustomEvent('boardroom:sync'));
       }
     });
 

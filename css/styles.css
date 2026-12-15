@@ -305,6 +305,26 @@ body {
   animation: pulse 1.2s infinite;
 }
 
+/* Text-to-Speech Audio Player Equalizer & Spoken Bubble Highlight */
+@keyframes ttsEqBounce {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.tts-eq-bar {
+  transform-origin: bottom;
+  animation: ttsEqBounce 0.75s ease-in-out infinite;
+}
+
+.is-tts-speaking-bubble {
+  border-color: rgba(201, 162, 39, 0.75) !important;
+  box-shadow: 0 0 0 1px rgba(201, 162, 39, 0.35), 0 8px 24px -6px rgba(201, 162, 39, 0.18);
+}
+
 /* Executive Print & PDF Export Stylesheet */
 @media print {
   body {

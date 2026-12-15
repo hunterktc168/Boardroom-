@@ -52,19 +52,39 @@ export function renderMarkdown(markdown = '') {
   // 5. Horizontal Rules: --- or ***
   text = text.replace(/^(?:---|\*\*\*|___)$/gm, '<hr class="my-4 border-subtle" />');
 
-  // 6. Inline Code: `code`
-  text = text.replace(/`([^`\n]+)`/g, '<code class="px-1.5 py-0.5 rounded bg-[#080B0F] border border-subtle font-mono text-xs text-brass-light">$1</code>');
+  // 6. Inline Code: `code` (placeholder before emphasis/links so underscores/asterisks inside code aren't parsed)
+  const inlineCodes = [];
+  text = text.replace(/`([^`\n]+)`/g, (match, code) => {
+    const id = `@@INLINECODE${inlineCodes.length}@@`;
+    inlineCodes.push(
+      `<code class="px-1.5 py-0.5 rounded bg-[#080B0F] border border-subtle font-mono text-xs text-brass-light">${code}</code>`
+    );
+    return id;
+  });
 
-  // 7. Bold and Italic
+  // 7. Safe Links: [text](url) - only http, https, mailto, relative # (placeholder before emphasis so underscores in URLs aren't mangled)
+  const safeLinks = [];
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+|#[^\s)]+)\)/g, (match, label, href) => {
+    const id = `@@SAFELINK${safeLinks.length}@@`;
+    safeLinks.push(
+      `<a href="${href}" target="_blank" rel="noopener noreferrer" class="text-brass-light hover:underline font-medium">${label}</a>`
+    );
+    return id;
+  });
+
+  // 8. Bold and Italic (respect word boundaries for underscores so snake_case is preserved)
   text = text.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong class="font-bold"><em>$1</em></strong>');
   text = text.replace(/\*\*([^*]+)\*\*/g, '<strong class="font-semibold text-slate-100">$1</strong>');
-  text = text.replace(/__([^_]+)__/g, '<strong class="font-semibold text-slate-100">$1</strong>');
+  text = text.replace(/(^|[\s(>])__([^_\n]+?)__(?=[\s)<.,!?;:]|$)/gm, '$1<strong class="font-semibold text-slate-100">$2</strong>');
   text = text.replace(/\*([^*\n]+)\*/g, '<em class="italic">$1</em>');
-  text = text.replace(/_([^_\n]+)_/g, '<em class="italic">$1</em>');
+  text = text.replace(/(^|[\s(>])_([^_\n]+?)_(?=[\s)<.,!?;:]|$)/gm, '$1<em class="italic">$2</em>');
 
-  // 8. Safe Links: [text](url) - only http, https, mailto, relative #
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+|#[^\s)]+)\)/g, (match, label, href) => {
-    return `<a href="${href}" target="_blank" rel="noopener noreferrer" class="text-brass-light hover:underline font-medium">${label}</a>`;
+  // Restore inline code and safe links
+  safeLinks.forEach((linkHtml, idx) => {
+    text = text.replace(`@@SAFELINK${idx}@@`, linkHtml);
+  });
+  inlineCodes.forEach((codeHtml, idx) => {
+    text = text.replace(`@@INLINECODE${idx}@@`, codeHtml);
   });
 
   // 9. Lists

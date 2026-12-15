@@ -5,6 +5,7 @@
 
 import { DEFAULT_AGENTS, PHASES, PHASE_AGENTS, THE_CHAIR } from './agents.js';
 import { seedAgentsIfEmpty, getAll, get, getSetting } from './db.js';
+import { escapeHtml } from './markdown.js';
 import * as DashboardView from './views/dashboard.js';
 import * as VentureView from './views/venture.js';
 import * as AgentsView from './views/agents.js';
@@ -136,10 +137,26 @@ async function navigate() {
       console.error('View render error:', err);
       root.innerHTML = `
         <div class="panel p-6 border-danger/40 bg-danger/10 text-danger text-sm">
-          <strong>Error rendering view:</strong> ${err.message}
+          <strong>Error rendering view:</strong> ${escapeHtml(err?.message || 'Unexpected error')}
         </div>
       `;
     }
+  }
+
+  // Re-sync active venture after view render (in case view initialized or switched venture)
+  if (params.ventureId) {
+    const updatedV = await get('ventures', params.ventureId);
+    if (updatedV) {
+      state.currentVenture = { id: updatedV.id, name: updatedV.name, thesis: updatedV.oneliner || updatedV.thesis };
+    }
+  } else {
+    const storedName = await getSetting('active_venture_name');
+    const storedId = await getSetting('active_venture_id');
+    state.currentVenture = {
+      id: storedId || 'default',
+      name: storedName || 'Boardroom',
+      thesis: ''
+    };
   }
 
   // Synchronize Chrome Elements
@@ -271,7 +288,9 @@ async function updateRightRail(currentPhaseId) {
   const allowedAgentIds = PHASE_AGENTS[currentPhaseId] || ['maya', 'sam', 'david'];
   const assignedAgents = [
     THE_CHAIR,
-    ...roster.filter(a => a.enabled && allowedAgentIds.includes(a.id))
+    ...roster
+      .filter(a => a.enabled && allowedAgentIds.includes(a.id))
+      .sort((a, b) => allowedAgentIds.indexOf(a.id) - allowedAgentIds.indexOf(b.id))
   ];
 
   if (countBadge) {
@@ -359,9 +378,22 @@ async function init() {
   // Hash change listener
   window.addEventListener('hashchange', navigate);
 
-  // Cross-view state synchronization listener (sidebar stepper, right rail)
+  // Cross-view state synchronization listener (sidebar stepper, right rail, active venture)
   window.addEventListener('boardroom:sync', async () => {
     const { route, params } = resolveRoute();
+    const storedName = await getSetting('active_venture_name');
+    const storedId = await getSetting('active_venture_id');
+    if (params.ventureId) {
+      const v = await get('ventures', params.ventureId);
+      if (v) state.currentVenture = { id: v.id, name: v.name, thesis: v.oneliner || v.thesis };
+    } else {
+      state.currentVenture = {
+        id: storedId || 'default',
+        name: storedName || 'Boardroom',
+        thesis: ''
+      };
+    }
+    updateTopBar(route.name, params);
     await updateSidebar(route.name, params);
     await updateRightRail(params.phase || 'ideation');
   });

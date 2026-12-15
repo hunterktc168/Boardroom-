@@ -11,8 +11,11 @@
  * - 2-step keyboard-navigable New Venture modal with 140-char live counter and Phase 1 board preview
  */
 
-import { getAll, saveVenture, deleteVenture, duplicateVenture, getVentureStats, setSetting, put } from '../db.js';
+import { getAll, saveVenture, deleteVenture, duplicateVenture, getVentureStats, getSetting, setSetting, put } from '../db.js';
 import { PHASES, PHASE_AGENTS, DEFAULT_AGENTS, THE_CHAIR } from '../agents.js';
+import { escapeHtml } from '../markdown.js';
+
+let activeDashboardEscHandler = null;
 
 // Pre-configured Starter Venture Templates
 export const SAMPLE_TEMPLATES = [
@@ -237,7 +240,7 @@ export async function render(container, params = {}) {
             </div>
             <h3 class="font-serif text-lg text-slate-200">No matching ventures found</h3>
             <p class="text-xs text-muted max-w-sm mx-auto">
-              No portfolio company matches "${searchTerm}". Try a different search query or clear the filter.
+              No portfolio company matches "${escapeHtml(searchTerm)}". Try a different search query or clear the filter.
             </p>
           </div>
         `;
@@ -360,16 +363,35 @@ export async function render(container, params = {}) {
     renamingVenture = null;
   });
 
-  document.getElementById('confirm-rename-btn')?.addEventListener('click', async () => {
+  document.getElementById('rename-modal-backdrop')?.addEventListener('click', () => {
+    document.getElementById('rename-modal-backdrop')?.classList.add('hidden');
+    renamingVenture = null;
+  });
+
+  async function submitRename() {
     const input = document.getElementById('rename-input');
     const newName = input?.value.trim();
     if (newName && renamingVenture) {
       renamingVenture.name = newName;
       renamingVenture.updatedAt = Date.now();
       await saveVenture(renamingVenture);
+      const activeId = await getSetting('active_venture_id');
+      if (activeId === renamingVenture.id) {
+        await setSetting('active_venture_name', newName);
+        window.dispatchEvent(new CustomEvent('boardroom:sync'));
+      }
       document.getElementById('rename-modal-backdrop')?.classList.add('hidden');
+      renamingVenture = null;
       ventures = await getAll('ventures');
       renderGrid();
+    }
+  }
+
+  document.getElementById('confirm-rename-btn')?.addEventListener('click', submitRename);
+  document.getElementById('rename-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitRename();
     }
   });
 
@@ -390,11 +412,49 @@ export async function render(container, params = {}) {
     deletingVenture = null;
   });
 
+  document.getElementById('delete-modal-backdrop')?.addEventListener('click', () => {
+    document.getElementById('delete-modal-backdrop')?.classList.add('hidden');
+    deletingVenture = null;
+  });
+
+  document.getElementById('new-venture-modal-backdrop')?.addEventListener('click', closeNewVentureModal);
+
+  if (activeDashboardEscHandler) {
+    document.removeEventListener('keydown', activeDashboardEscHandler);
+  }
+  activeDashboardEscHandler = (e) => {
+    if (e.key === 'Escape') {
+      closeNewVentureModal();
+      document.getElementById('rename-modal-backdrop')?.classList.add('hidden');
+      document.getElementById('delete-modal-backdrop')?.classList.add('hidden');
+      renamingVenture = null;
+      deletingVenture = null;
+    }
+  };
+  document.addEventListener('keydown', activeDashboardEscHandler);
+  window.addEventListener('hashchange', () => {
+    if (activeDashboardEscHandler) {
+      document.removeEventListener('keydown', activeDashboardEscHandler);
+      activeDashboardEscHandler = null;
+    }
+    document.body.classList.remove('overflow-hidden');
+  }, { once: true });
+
   document.getElementById('confirm-delete-btn')?.addEventListener('click', async () => {
     if (deletingVenture) {
-      await deleteVenture(deletingVenture.id);
+      const deletedId = deletingVenture.id;
+      await deleteVenture(deletedId);
       document.getElementById('delete-modal-backdrop')?.classList.add('hidden');
+      deletingVenture = null;
       ventures = await getAll('ventures');
+
+      const activeId = await getSetting('active_venture_id');
+      if (activeId === deletedId) {
+        const nextVenture = ventures[0] || null;
+        await setSetting('active_venture_id', nextVenture ? nextVenture.id : 'default');
+        await setSetting('active_venture_name', nextVenture ? nextVenture.name : 'Boardroom');
+        window.dispatchEvent(new CustomEvent('boardroom:sync'));
+      }
       renderGrid();
     }
   });
@@ -585,16 +645,18 @@ async function createVentureFromTemplate(template) {
   });
 
   // Seed welcome session in Phase 1: Ideation
-  const sessionId = `s_${venture.id}_ideation`;
+  const sessionId = `s_${venture.id}_ideation_all`;
   await put('sessions', {
     id: sessionId,
     ventureId: venture.id,
     phase: 'ideation',
+    agentId: 'all',
     messages: [
       {
         id: `m_${Date.now()}`,
         author: 'The Chair',
-        role: 'chair',
+        agentId: 'chair',
+        role: 'The Chair',
         text: template.welcomeMessage,
         timestamp: Date.now()
       }
@@ -824,7 +886,7 @@ function renderModalStep() {
         <div class="p-3.5 rounded-lg bg-base border border-subtle">
           <div class="flex items-center justify-between mb-1">
             <h4 class="font-serif text-base text-slate-100">${escapeHtml(newVentureState.name)}</h4>
-            <span class="chip text-[10px] py-0 px-1.5 bg-panel">${newVentureState.industry} · ${newVentureState.stage}</span>
+            <span class="chip text-[10px] py-0 px-1.5 bg-panel">${escapeHtml(newVentureState.industry)} · ${escapeHtml(newVentureState.stage)}</span>
           </div>
           <p class="text-muted leading-relaxed">${escapeHtml(newVentureState.oneliner)}</p>
         </div>
@@ -893,16 +955,18 @@ function renderModalStep() {
       
 Maya Chen, David Okafor, and Sam Torres are seated at the table. Our objective today is to explore contrarian wedge opportunities, examine customer jobs-to-be-done, and establish our foundational hypothesis testing roadmap.`;
 
-      const sessionId = `s_${venture.id}_ideation`;
+      const sessionId = `s_${venture.id}_ideation_all`;
       await put('sessions', {
         id: sessionId,
         ventureId: venture.id,
         phase: 'ideation',
+        agentId: 'all',
         messages: [
           {
             id: `m_${Date.now()}`,
             author: 'The Chair',
-            role: 'chair',
+            agentId: 'chair',
+            role: 'The Chair',
             text: welcomeText,
             timestamp: Date.now()
           }
@@ -920,13 +984,4 @@ Maya Chen, David Okafor, and Sam Torres are seated at the table. Our objective t
       window.location.hash = `#/venture/${venture.id}/boardroom`;
     });
   }
-}
-
-function escapeHtml(str) {
-  return (str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
 }

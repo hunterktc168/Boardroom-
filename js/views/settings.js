@@ -10,6 +10,8 @@
 import { getSetting, setSetting, resetAllData, dbSelfTest } from '../db.js';
 import { testConnection, MockProvider, OpenAIProvider, AnthropicProvider, GeminiProvider } from '../llm.js';
 import { DEFAULT_AGENTS } from '../agents.js';
+import { ttsPlayer, isSpeechSupported } from '../tts.js';
+import { escapeHtml } from '../markdown.js';
 
 export async function render(container, params = {}) {
   // Update Topbar action slot
@@ -27,11 +29,47 @@ export async function render(container, params = {}) {
 
   // Load persisted settings (mock default)
   const provider = await getSetting('llm_provider_type', 'mock');
-  const apiKey = await getSetting('llm_api_key', '');
-  const baseUrl = await getSetting('llm_base_url', '');
-  const model = await getSetting('llm_model', '');
-  const temperature = parseFloat(await getSetting('llm_temperature', '0.7'));
-  const maxTokens = parseInt(await getSetting('llm_max_tokens', '2048'), 10);
+  const legacyKey = await getSetting('llm_api_key', '');
+  const legacyUrl = await getSetting('llm_base_url', '');
+  const legacyModel = await getSetting('llm_model', '');
+
+  const providerConfigs = {
+    mock: { apiKey: '', baseUrl: '', model: '' },
+    openai: {
+      apiKey: (await getSetting('openai_api_key', '')) || (provider === 'openai' ? legacyKey : ''),
+      baseUrl: (await getSetting('openai_base_url', '')) || (provider === 'openai' ? legacyUrl : ''),
+      model: (await getSetting('openai_model', '')) || (provider === 'openai' ? legacyModel : '')
+    },
+    anthropic: {
+      apiKey: (await getSetting('anthropic_api_key', '')) || (provider === 'anthropic' ? legacyKey : ''),
+      baseUrl: (await getSetting('anthropic_base_url', '')) || (provider === 'anthropic' ? legacyUrl : ''),
+      model: (await getSetting('anthropic_model', '')) || (provider === 'anthropic' ? legacyModel : '')
+    },
+    gemini: {
+      apiKey: (await getSetting('gemini_api_key', '')) || (provider === 'gemini' ? legacyKey : ''),
+      baseUrl: '',
+      model: (await getSetting('gemini_model', '')) || (provider === 'gemini' ? legacyModel : '')
+    }
+  };
+
+  const activeConfig = providerConfigs[provider] || providerConfigs.mock;
+  const apiKey = activeConfig.apiKey;
+  const baseUrl = activeConfig.baseUrl;
+  const model = activeConfig.model;
+  const rawTemp = parseFloat(await getSetting('llm_temperature', '0.7'));
+  const temperature = Number.isFinite(rawTemp) ? rawTemp : 0.7;
+  const rawMax = parseInt(await getSetting('llm_max_tokens', '2048'), 10);
+  const maxTokens = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 2048;
+
+  // Load persisted Voice / TTS settings
+  await ttsPlayer.init();
+  const speechSupported = isSpeechSupported();
+  const ttsVoiceURI = await getSetting('tts_voice_uri', 'auto');
+  const rawTtsRate = parseFloat(await getSetting('tts_rate', '1.0'));
+  const ttsRate = Number.isFinite(rawTtsRate) ? Math.max(0.5, Math.min(1.8, rawTtsRate)) : 1.0;
+  const rawTtsAuto = await getSetting('tts_auto_speak', 'true');
+  const ttsAutoSpeak = rawTtsAuto !== 'false' && rawTtsAuto !== false;
+  const availableVoices = speechSupported ? ttsPlayer.getAllVoices() : [];
 
   // Default placeholders per provider
   const defaultsByProvider = {
@@ -128,7 +166,7 @@ export async function render(container, params = {}) {
                   type="password" 
                   id="api-key-input" 
                   class="input font-mono text-xs pr-20" 
-                  value="${apiKey}" 
+                  value="${escapeHtml(apiKey)}" 
                   placeholder="${provider === 'mock' ? 'No key required for Mock provider' : 'Paste API key here...'}" 
                   ${provider === 'mock' ? 'disabled' : ''} 
                 />
@@ -149,9 +187,9 @@ export async function render(container, params = {}) {
                 type="text" 
                 id="base-url-input" 
                 class="input font-mono text-xs" 
-                value="${baseUrl}" 
+                value="${escapeHtml(baseUrl)}" 
                 placeholder="${currentDefaults.url}" 
-                ${provider === 'mock' ? 'disabled' : ''} 
+                ${provider === 'mock' || provider === 'gemini' ? 'disabled' : ''} 
               />
               <span id="base-url-hint" class="text-[11px] text-faint mt-1 block">
                 Default: ${currentDefaults.url}
@@ -166,7 +204,7 @@ export async function render(container, params = {}) {
                 type="text" 
                 id="model-input" 
                 class="input font-mono text-xs" 
-                value="${model}" 
+                value="${escapeHtml(model)}" 
                 placeholder="${currentDefaults.model}" 
                 ${provider === 'mock' ? 'disabled' : ''} 
               />
@@ -237,6 +275,93 @@ export async function render(container, params = {}) {
             <button type="submit" class="btn btn-primary text-xs py-2 px-5">
               Save Settings
             </button>
+          </div>
+        </div>
+
+        <!-- Voice Settings (Boardroom Web Speech API Narration) -->
+        <div class="panel p-6 border-subtle space-y-6" id="voice-settings-panel">
+          <div class="flex items-center justify-between pb-4 border-b border-subtle flex-wrap gap-2">
+            <div>
+              <h2 class="font-serif text-2xl text-slate-100">Voice Settings</h2>
+              <p class="text-xs text-muted">
+                Configure Web Speech API browser voice selection, speech rate, and auto-announce behavior for boardroom narration
+              </p>
+            </div>
+            <span class="chip text-xs bg-base border-subtle ${speechSupported ? 'text-brass-light border-brass/30' : 'text-danger border-danger/30'}" id="voice-support-chip">
+              ${speechSupported
+                ? (availableVoices.length > 0 ? `${availableVoices.length} Voices Available` : 'Web Speech Ready')
+                : 'Speech API Unavailable'}
+            </span>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <!-- Browser Voice Selector -->
+            <div>
+              <label for="voice-select" class="block text-xs font-medium text-slate-300 mb-1.5">
+                Narration Voice
+              </label>
+              <select id="voice-select" class="input text-xs font-medium bg-base" ${!speechSupported ? 'disabled' : ''}>
+                <option value="auto" ${ttsVoiceURI === 'auto' ? 'selected' : ''}>Auto (Persona-Matched Voices per Director)</option>
+                ${buildVoiceOptionsHtml(availableVoices, ttsVoiceURI)}
+              </select>
+              <span class="text-[11px] text-faint mt-1.5 block leading-relaxed">
+                Select a specific browser voice to override all narration, or leave on Auto to vary voices across directors.
+              </span>
+            </div>
+
+            <!-- Speech Rate Slider -->
+            <div>
+              <div class="flex items-center justify-between mb-2">
+                <label for="speech-rate-slider" class="text-xs font-medium text-slate-300">
+                  Speech Rate
+                </label>
+                <span id="speech-rate-display" class="font-mono text-xs text-brass-light font-bold">
+                  ${formatRateLabel(ttsRate)}
+                </span>
+              </div>
+              <input
+                type="range"
+                id="speech-rate-slider"
+                min="0.5"
+                max="1.8"
+                step="0.05"
+                value="${ttsRate}"
+                class="w-full accent-brass cursor-pointer"
+                ${!speechSupported ? 'disabled' : ''}
+              />
+              <div class="flex justify-between text-[10px] text-faint mt-1">
+                <span>0.5x (Slow)</span>
+                <span>1.0x (Standard)</span>
+                <span>1.8x (Fast)</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Auto-Announce Toggle & Voice Preview -->
+          <div class="pt-4 border-t border-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <label class="inline-flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                id="voice-auto-speak-checkbox"
+                class="rounded border-subtle text-brass focus:ring-brass bg-base cursor-pointer"
+                ${ttsAutoSpeak ? 'checked' : ''}
+                ${!speechSupported ? 'disabled' : ''}
+              />
+              <span>Automatically announce and read new boardroom deliberations aloud</span>
+            </label>
+
+            <div class="flex items-center gap-3 flex-wrap">
+              <span id="voice-status-pill" class="text-xs text-muted"></span>
+              <button type="button" id="preview-voice-btn" class="btn btn-ghost border border-brass/40 text-brass-light hover:bg-brass/10 text-xs" ${!speechSupported ? 'disabled' : ''}>
+                <svg class="w-3.5 h-3.5 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z" />
+                </svg>
+                <span>Preview Voice</span>
+              </button>
+              <button type="submit" class="btn btn-primary text-xs py-2 px-5">
+                Save Settings
+              </button>
+            </div>
           </div>
         </div>
       </form>
@@ -320,13 +445,37 @@ export async function render(container, params = {}) {
   `;
 
   // Attach all interactive event listeners
-  wireSettingsEvents(container, defaultsByProvider);
+  wireSettingsEvents(container, defaultsByProvider, ttsVoiceURI, providerConfigs, provider);
+}
+
+function formatRateLabel(rate) {
+  const num = Number(rate) || 1.0;
+  return `${num.toFixed(2).replace(/\.?0+$/, (m) => (m === '.00' ? '.0' : ''))}x`;
+}
+
+function buildVoiceOptionsHtml(voices = [], selectedURI = 'auto') {
+  if (!voices || voices.length === 0) return '';
+  const sorted = [...voices].sort((a, b) => {
+    const aEn = (a.lang || '').toLowerCase().startsWith('en') ? 0 : 1;
+    const bEn = (b.lang || '').toLowerCase().startsWith('en') ? 0 : 1;
+    if (aEn !== bEn) return aEn - bEn;
+    return (a.name || '').localeCompare(b.name || '');
+  });
+
+  return sorted
+    .map((v) => {
+      const val = v.voiceURI || v.name;
+      const isSelected = selectedURI === val || selectedURI === v.name;
+      const defaultTag = v.default ? ' — Default' : '';
+      return `<option value="${escapeHtml(val)}" ${isSelected ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.lang || 'unknown')})${defaultTag}</option>`;
+    })
+    .join('');
 }
 
 /**
  * Attach form event handlers
  */
-function wireSettingsEvents(container, defaultsByProvider) {
+function wireSettingsEvents(container, defaultsByProvider, initialVoiceURI = 'auto', providerConfigs = {}, initialProvider = 'mock') {
   const form = document.getElementById('settings-form');
   const topbarSaveBtn = document.getElementById('save-settings-topbar-btn');
   const providerSelect = document.getElementById('provider-select');
@@ -342,6 +491,8 @@ function wireSettingsEvents(container, defaultsByProvider) {
   const baseUrlHint = document.getElementById('base-url-hint');
   const modelHint = document.getElementById('model-hint');
 
+  let currentProvider = initialProvider;
+
   // Temperature slider listener
   if (tempSlider && tempDisplay) {
     tempSlider.addEventListener('input', (e) => {
@@ -349,11 +500,19 @@ function wireSettingsEvents(container, defaultsByProvider) {
     });
   }
 
-  // Provider dropdown change
+  // Provider dropdown change: preserve edits on previous provider & load target provider fields
   if (providerSelect) {
     providerSelect.addEventListener('change', (e) => {
+      providerConfigs[currentProvider] = {
+        apiKey: apiKeyInput ? apiKeyInput.value.trim() : '',
+        baseUrl: baseUrlInput ? baseUrlInput.value.trim() : '',
+        model: modelInput ? modelInput.value.trim() : ''
+      };
+
       const p = e.target.value;
+      currentProvider = p;
       const defs = defaultsByProvider[p] || defaultsByProvider.mock;
+      const nextCfg = providerConfigs[p] || { apiKey: '', baseUrl: '', model: '' };
 
       if (activeChip) activeChip.textContent = `Selected: ${p.toUpperCase()}`;
 
@@ -361,13 +520,19 @@ function wireSettingsEvents(container, defaultsByProvider) {
         apiKeyInput.disabled = true;
         baseUrlInput.disabled = true;
         modelInput.disabled = true;
+        apiKeyInput.value = '';
+        baseUrlInput.value = '';
+        modelInput.value = '';
         apiKeyInput.placeholder = 'No key required for Mock provider';
         if (providerHint) providerHint.textContent = 'Runs 100% offline with deterministic, persona-aware replies echoing your venture and last message.';
         if (keyHint) keyHint.textContent = 'Mock engine does not require an API key.';
       } else {
         apiKeyInput.disabled = false;
-        baseUrlInput.disabled = false;
+        baseUrlInput.disabled = (p === 'gemini');
         modelInput.disabled = false;
+        apiKeyInput.value = nextCfg.apiKey || '';
+        baseUrlInput.value = nextCfg.baseUrl || '';
+        modelInput.value = nextCfg.model || '';
         apiKeyInput.placeholder = 'Paste API key here...';
         if (providerHint) providerHint.textContent = `Connects directly to ${p} via browser fetch and SSE streaming.`;
         if (keyHint) keyHint.textContent = 'Stored strictly in local client IndexedDB.';
@@ -393,6 +558,121 @@ function wireSettingsEvents(container, defaultsByProvider) {
     });
   }
 
+  const voiceSelect = document.getElementById('voice-select');
+  const speechRateSlider = document.getElementById('speech-rate-slider');
+  const speechRateDisplay = document.getElementById('speech-rate-display');
+  const voiceAutoCheckbox = document.getElementById('voice-auto-speak-checkbox');
+  const previewVoiceBtn = document.getElementById('preview-voice-btn');
+  const voiceStatusPill = document.getElementById('voice-status-pill');
+  const voiceSupportChip = document.getElementById('voice-support-chip');
+
+  function showVoiceFeedback(msg, isError = false) {
+    if (!voiceStatusPill) return;
+    voiceStatusPill.innerHTML = `<span class="${isError ? 'text-danger' : 'text-success'} font-medium animate-fadeIn">${escapeHtml(msg)}</span>`;
+    setTimeout(() => {
+      if (voiceStatusPill.textContent === msg) {
+        voiceStatusPill.innerHTML = '';
+      }
+    }, 3000);
+  }
+
+  function refreshVoiceDropdown() {
+    if (!voiceSelect || !isSpeechSupported()) return;
+    const voices = ttsPlayer.getAllVoices();
+    const currentSelection = voiceSelect.value || ttsPlayer.voiceURI || initialVoiceURI || 'auto';
+    voiceSelect.innerHTML = `
+      <option value="auto" ${currentSelection === 'auto' ? 'selected' : ''}>Auto (Persona-Matched Voices per Director)</option>
+      ${buildVoiceOptionsHtml(voices, currentSelection)}
+    `;
+    if (voiceSupportChip) {
+      voiceSupportChip.textContent = voices.length > 0 ? `${voices.length} Voices Available` : 'Web Speech Ready';
+    }
+  }
+
+  // Subscribe to async browser voice loading & preview playback state
+  const unsubscribeTTS = ttsPlayer.subscribe((ttsState) => {
+    if (previewVoiceBtn) {
+      const span = previewVoiceBtn.querySelector('span');
+      if (span) {
+        span.textContent = ttsState.status === 'playing' ? 'Stop Preview' : 'Preview Voice';
+      }
+    }
+    if (ttsState.voicesCount > 0 && voiceSelect && voiceSelect.options.length <= 1) {
+      refreshVoiceDropdown();
+    }
+  });
+
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window && typeof window.speechSynthesis.addEventListener === 'function') {
+    window.speechSynthesis.addEventListener('voiceschanged', refreshVoiceDropdown);
+  }
+
+  const cleanupVoiceListeners = () => {
+    unsubscribeTTS();
+    ttsPlayer.stop();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window && typeof window.speechSynthesis.removeEventListener === 'function') {
+      window.speechSynthesis.removeEventListener('voiceschanged', refreshVoiceDropdown);
+    }
+  };
+  window.addEventListener('hashchange', cleanupVoiceListeners, { once: true });
+
+  // Speech rate live display & immediate persistence
+  if (speechRateSlider && speechRateDisplay) {
+    speechRateSlider.addEventListener('input', (e) => {
+      speechRateDisplay.textContent = formatRateLabel(e.target.value);
+    });
+    speechRateSlider.addEventListener('change', async (e) => {
+      await ttsPlayer.setRate(parseFloat(e.target.value));
+      showVoiceFeedback('✓ Speech rate saved');
+    });
+  }
+
+  // Voice selection immediate persistence
+  if (voiceSelect) {
+    voiceSelect.addEventListener('change', async (e) => {
+      await ttsPlayer.setVoiceURI(e.target.value);
+      showVoiceFeedback('✓ Voice preference saved');
+    });
+  }
+
+  // Auto-announce checkbox immediate persistence
+  if (voiceAutoCheckbox) {
+    voiceAutoCheckbox.addEventListener('change', async (e) => {
+      await ttsPlayer.setAutoSpeak(e.target.checked);
+      showVoiceFeedback('✓ Auto-announce preference saved');
+    });
+  }
+
+  // Preview Voice button
+  if (previewVoiceBtn) {
+    previewVoiceBtn.addEventListener('click', async () => {
+      const state = ttsPlayer.getState();
+      if (state.status !== 'idle') {
+        ttsPlayer.stop();
+        return;
+      }
+
+      ttsPlayer.unlockFromGesture();
+      if (voiceSelect) {
+        await ttsPlayer.setVoiceURI(voiceSelect.value);
+      }
+      if (speechRateSlider) {
+        await ttsPlayer.setRate(parseFloat(speechRateSlider.value));
+      }
+
+      const played = ttsPlayer.speakMessage({
+        id: `preview_${Date.now()}`,
+        agentId: 'maya',
+        author: 'Maya Chen',
+        role: 'Chief Innovation Officer',
+        text: 'This is a preview of your boardroom narration voice and speech rate settings.'
+      });
+
+      if (!played) {
+        showVoiceFeedback('No speech synthesis voice available in this browser.', true);
+      }
+    });
+  }
+
   // Save Settings Routine
   async function saveSettings() {
     const selectedProvider = providerSelect ? providerSelect.value : 'mock';
@@ -409,21 +689,34 @@ function wireSettingsEvents(container, defaultsByProvider) {
     await setSetting('llm_temperature', tempVal);
     await setSetting('llm_max_tokens', maxTokensVal);
 
-    // Also sync provider-specific slots for seamless backward-compatibility
+    // Sync provider-specific slots unconditionally (clearing field reverts to default)
     if (selectedProvider === 'openai') {
       await setSetting('openai_api_key', keyVal);
-      if (baseUrlVal) await setSetting('openai_base_url', baseUrlVal);
-      if (modelVal) await setSetting('openai_model', modelVal);
+      await setSetting('openai_base_url', baseUrlVal);
+      await setSetting('openai_model', modelVal);
     } else if (selectedProvider === 'anthropic') {
       await setSetting('anthropic_api_key', keyVal);
-      if (baseUrlVal) await setSetting('anthropic_base_url', baseUrlVal);
-      if (modelVal) await setSetting('anthropic_model', modelVal);
+      await setSetting('anthropic_base_url', baseUrlVal);
+      await setSetting('anthropic_model', modelVal);
     } else if (selectedProvider === 'gemini') {
       await setSetting('gemini_api_key', keyVal);
-      if (modelVal) await setSetting('gemini_model', modelVal);
+      await setSetting('gemini_model', modelVal);
+    }
+    providerConfigs[selectedProvider] = { apiKey: keyVal, baseUrl: baseUrlVal, model: modelVal };
+
+    // Persist Voice Settings
+    if (voiceSelect) {
+      await ttsPlayer.setVoiceURI(voiceSelect.value);
+    }
+    if (speechRateSlider) {
+      await ttsPlayer.setRate(parseFloat(speechRateSlider.value));
+    }
+    if (voiceAutoCheckbox) {
+      await ttsPlayer.setAutoSpeak(voiceAutoCheckbox.checked);
     }
 
     showSaveFeedback();
+    showVoiceFeedback('✓ Voice settings saved');
   }
 
   function showSaveFeedback() {
@@ -471,12 +764,17 @@ function wireSettingsEvents(container, defaultsByProvider) {
       forgetModal.classList.add('hidden');
     });
 
+    forgetModal.addEventListener('click', () => {
+      forgetModal.classList.add('hidden');
+    });
+
     confirmForgetBtn?.addEventListener('click', async () => {
       forgetModal.classList.add('hidden');
       await setSetting('llm_api_key', '');
       await setSetting('openai_api_key', '');
       await setSetting('anthropic_api_key', '');
       await setSetting('gemini_api_key', '');
+      Object.values(providerConfigs).forEach(cfg => { if (cfg) cfg.apiKey = ''; });
 
       if (apiKeyInput) apiKeyInput.value = '';
 
@@ -530,9 +828,9 @@ function wireSettingsEvents(container, defaultsByProvider) {
 
       if (pill) {
         if (res.ok) {
-          pill.innerHTML = `<span class="text-success font-medium">✓ ${res.message}</span>`;
+          pill.innerHTML = `<span class="text-success font-medium">✓ ${escapeHtml(res.message)}</span>`;
         } else {
-          pill.innerHTML = `<span class="text-danger font-medium">✗ ${res.message}</span>`;
+          pill.innerHTML = `<span class="text-danger font-medium">✗ ${escapeHtml(res.message)}</span>`;
         }
       }
     });
@@ -550,12 +848,12 @@ function wireSettingsEvents(container, defaultsByProvider) {
       if (result.ok) {
         diagnosticLog.innerHTML = `
           <div class="text-success font-semibold mb-1">✓ IndexedDB Self-Test Passed (${result.durationMs}ms)</div>
-          <div class="text-slate-400 text-[11px]">${result.details}</div>
+          <div class="text-slate-400 text-[11px]">${escapeHtml(result.details)}</div>
         `;
       } else {
         diagnosticLog.innerHTML = `
           <div class="text-danger font-semibold mb-1">✗ Self-Test Failed (${result.durationMs}ms)</div>
-          <div class="text-danger text-[11px]">${result.error}</div>
+          <div class="text-danger text-[11px]">${escapeHtml(result.error)}</div>
         `;
       }
     });
@@ -581,11 +879,16 @@ function wireSettingsEvents(container, defaultsByProvider) {
       deleteModal.classList.add('hidden');
     });
 
+    deleteModal.addEventListener('click', () => {
+      deleteModal.classList.add('hidden');
+    });
+
     confirmDeleteBtn?.addEventListener('click', async () => {
       const confirmVal = deleteInput?.value.trim();
       if (confirmVal === 'DELETE') {
         deleteModal.classList.add('hidden');
         await resetAllData(DEFAULT_AGENTS);
+        ttsPlayer.resetDefaults();
         window.dispatchEvent(new CustomEvent('boardroom:sync'));
         window.location.hash = '#/dashboard';
       } else {
@@ -593,4 +896,15 @@ function wireSettingsEvents(container, defaultsByProvider) {
       }
     });
   }
+
+  const onEscapeSettings = (e) => {
+    if (e.key === 'Escape') {
+      forgetModal?.classList.add('hidden');
+      deleteModal?.classList.add('hidden');
+    }
+  };
+  document.addEventListener('keydown', onEscapeSettings);
+  window.addEventListener('hashchange', () => {
+    document.removeEventListener('keydown', onEscapeSettings);
+  }, { once: true });
 }

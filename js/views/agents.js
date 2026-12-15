@@ -8,8 +8,9 @@
 
 import { DEFAULT_AGENTS, THE_CHAIR, getAgent } from '../agents.js';
 import { getAll, getSetting, put, resetAgentsToDefault, seedAgentsIfEmpty } from '../db.js';
+import { escapeHtml } from '../markdown.js';
 
-let selectedAgent = null;
+let activeEscapeHandler = null;
 
 export async function render(container, params = {}) {
   // Update Topbar action slot
@@ -172,6 +173,8 @@ export async function render(container, params = {}) {
       <div id="agent-modal-content" class="panel max-w-2xl w-full max-h-[90vh] overflow-y-auto border-subtle shadow-2xl animate-fadeIn p-6 sm:p-8 space-y-6" onclick="event.stopPropagation()">
         <!-- Modal body injected dynamically -->
       </div>
+    </div>
+
     <!-- Reset Roster Confirmation Modal -->
     <div id="reset-roster-modal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
       <div class="panel max-w-md w-full border-danger/40 p-6 space-y-4" onclick="event.stopPropagation()">
@@ -217,9 +220,14 @@ function wireEventListeners(container, agents) {
       resetModal.classList.add('hidden');
     });
 
+    resetModal.addEventListener('click', () => {
+      resetModal.classList.add('hidden');
+    });
+
     confirmResetBtn?.addEventListener('click', async () => {
       resetModal.classList.add('hidden');
       await resetAgentsToDefault(DEFAULT_AGENTS);
+      window.dispatchEvent(new CustomEvent('boardroom:sync'));
       render(container);
     });
   }
@@ -267,7 +275,9 @@ function wireEventListeners(container, agents) {
         // Update badge count
         const activeCount = agents.filter(a => a.enabled).length;
         const countBadge = document.getElementById('active-agents-badge');
-        if (countBadge) countBadge.textContent = activeCount;
+        if (countBadge) countBadge.textContent = String(activeCount);
+
+        window.dispatchEvent(new CustomEvent('boardroom:sync'));
       }
     });
   });
@@ -278,9 +288,22 @@ function wireEventListeners(container, agents) {
     backdrop.addEventListener('click', closeAgentDrawer);
   }
 
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeAgentDrawer();
-  });
+  if (activeEscapeHandler) {
+    document.removeEventListener('keydown', activeEscapeHandler);
+  }
+  activeEscapeHandler = (e) => {
+    if (e.key === 'Escape') {
+      closeAgentDrawer();
+      resetModal?.classList.add('hidden');
+    }
+  };
+  document.addEventListener('keydown', activeEscapeHandler);
+  window.addEventListener('hashchange', () => {
+    if (activeEscapeHandler) {
+      document.removeEventListener('keydown', activeEscapeHandler);
+      activeEscapeHandler = null;
+    }
+  }, { once: true });
 }
 
 /**
@@ -301,14 +324,21 @@ async function openAgentDrawer(agent) {
 
   let turnsCount = 0;
   for (const session of sessions) {
-    if (!session.ventureId || session.ventureId === currentVentureId || session.ventureId === 'default') {
+    const matchesVenture = session.ventureId === currentVentureId || (!session.ventureId && currentVentureId === 'default');
+    if (matchesVenture) {
       const messages = session.messages || session.transcript || [];
       for (const msg of messages) {
-        const matchId = msg.agentId === agent.id || msg.authorId === agent.id;
-        const matchName = msg.author && msg.author.toLowerCase().includes(agent.name.toLowerCase());
-        const matchRole = msg.role && msg.role.toLowerCase() === agent.shortRole.toLowerCase();
-        const matchChair = agent.id === 'chair' && (msg.author === 'The Chair' || msg.agentId === 'chair');
-        if (matchId || matchName || matchRole || matchChair) {
+        const isFounder = msg.role === 'user' || msg.author === 'Founder' || msg.isFounder;
+        if (!isFounder && !msg.isError) {
+          const matchId = msg.agentId === agent.id || msg.authorId === agent.id;
+          const matchName = msg.author && msg.author.toLowerCase().includes(agent.name.toLowerCase());
+          const matchRole = msg.role && msg.role.toLowerCase() === agent.shortRole.toLowerCase();
+          const matchChair = agent.id === 'chair' && (msg.author === 'The Chair' || msg.agentId === 'chair');
+          if (matchId || matchName || matchRole || matchChair) {
+            turnsCount++;
+          }
+        }
+        if (agent.id === 'david' && msg.challenge?.text) {
           turnsCount++;
         }
       }
@@ -481,13 +511,4 @@ function closeAgentDrawer() {
     backdrop.classList.add('hidden');
     document.body.classList.remove('overflow-hidden');
   }
-}
-
-function escapeHtml(str) {
-  return (str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
 }
